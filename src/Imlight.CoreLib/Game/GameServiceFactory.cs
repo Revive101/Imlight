@@ -74,6 +74,8 @@ public class GameServiceFactory : ServiceFactory {
         typeof(FriendsService),
         typeof(GroupService),
         typeof(TutorialService),
+        typeof(TutorialTipService),
+        typeof(DungeonService),
         typeof(QuestService),
         typeof(CinematicService),
         typeof(PotionService),

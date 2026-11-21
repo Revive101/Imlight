@@ -136,6 +136,13 @@ public class GameWorld : ReceiveProtocolDispatcher, IWithTimers {
         }
     }
 
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES))]
+    private void ReceiveReleaseDungeonZones(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES message) {
+        if (_instanceContainers.TryGetValue(message.OwnerCharId, out var container)) {
+            container.Tell(message);
+        }
+    }
+
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONELOADTIMER))]
     private void ReceiveZoneTimerEnd(ZONE_102_PROTOCOL.MSG_ZONELOADTIMER message) {
         // If the timer is reached, the zone did not load within the timeout.

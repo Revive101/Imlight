@@ -35,7 +35,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/18/2026
  */
 
 using System;
@@ -135,6 +135,8 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     // The zones this one's teleports lead to, which each player coming in has the client download.
     private GAME_5_PROTOCOL.MSG_DOWNLOADPACKAGE _adjacentZonesDownload;
     private const string IDLE_EXPIRE_TIMER = "instance-idle-expire";
+    // Let go while wizards were in it (MSG_INSTANCEIDLEEXPIRE.Released): drops when the last one leaves.
+    private bool _dropWhenEmpty;
     private const int DEFAULT_INSTANCE_IDLE_MINUTES = 10;
     private const int PUBLIC_ZONE_IDLE_MINUTES = 10; // todo: tune
     private bool _activitySinceIdleRequest;
@@ -273,7 +275,13 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _players.Remove(message.PlayerActor);
         _pendingPlayerMoves.RemoveAll(move => move.PlayerActor.Equals(message.PlayerActor));
         ReleaseObjectIdentifier(message.MobileId);
-        ScheduleIdleExpiryIfEmpty();
+        if (_dropWhenEmpty && _players.Count == 0 && !_isLoading) {
+            Self.Tell(new ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE());
+        }
+        else {
+            ScheduleIdleExpiryIfEmpty();
+        }
+
         ReplyToRemovePlayer();
     }
 
@@ -550,6 +558,12 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE))]
     private void ReceiveInstanceIdleExpire(ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE message) {
         if (_players.Count > 0 || _isLoading) {
+            // Let go with wizards inside (a sigil room that is no dungeon is let go as they enter it): it drops when
+            // the last of them leaves, not after the idle minutes.
+            if (message.Released && IsInstance) {
+                _dropWhenEmpty = true;
+            }
+
             return;
         }
 
@@ -562,7 +576,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         }
 
         Logger.Information("Instance zone {ZoneName} idle with no players, dropping it.", Logger.Args(ZoneName));
-        Context.Parent.Tell(new ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE { ZoneName = ZonePath });
+        Context.Parent.Tell(new ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE { ZoneName = ZonePath, Idle = true });
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_PUBLICZONESTOPCHECK))]
@@ -620,6 +634,20 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
                     SpawnObjectID = (uint) spawnId,
                     OnlyIfAbsent = true,
                 }],
+                Targets = ZoneBroadcastTarget.Paths,
+            });
+        }
+
+        // An instance the character kept may still hold a creature that a quest has since despawned from
+        // another zone (Bleys stays in his arena until Benedict is talked to in the hall). Shared zones
+        // keep theirs: removing it there would take it from everyone.
+        if (!IsInstance) {
+            return;
+        }
+
+        foreach (var spawnId in RememberedSpawns.GetDespawned(wizard, ZonePath)) {
+            DispatchBroadcast(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+                Messages = [new ZONE_102_PROTOCOL.MSG_ZONEPATHDESPAWN { SpawnObjectID = (uint) spawnId }],
                 Targets = ZoneBroadcastTarget.Paths,
             });
         }

@@ -697,22 +697,44 @@ public static class SpiralDB {
         if (!Directory.Exists(dir)) {
             return 0;
         }
-        var files = Directory.GetFiles(dir, "*.json");
+        // Several files can describe one zone (QuestMaker adds teleports to a zone SpiralDB already has): their
+        // teleports are merged by trigger name. SpiralDB's own files are named by number (WizardZoneDatas_10433-A),
+        // QuestMaker's by zone (WizardZoneDatas_PA_Gauntlet_01_Room1); those are read last, so theirs win.
+        var files = Directory.GetFiles(dir, "*.json")
+            .OrderBy(f => !char.IsDigit(Path.GetFileName(f).Split('_', 2).ElementAtOrDefault(1)?.FirstOrDefault() ?? '0'))
+            .ThenBy(f => f, StringComparer.Ordinal)
+            .ToArray();
+        var loaded = new WizardZoneData[files.Length];
         var count = 0;
 
-        Parallel.ForEach(files, file => {
+        Parallel.For(0, files.Length, i => {
             try {
-                using var stream = File.OpenRead(file);
-                var zone = JsonSerializer.Deserialize<WizardZoneData>(stream, s_jsonOptions);
-                if (zone != null) {
-                    target[zone.ZoneName] = zone;
+                using var stream = File.OpenRead(files[i]);
+                loaded[i] = JsonSerializer.Deserialize<WizardZoneData>(stream, s_jsonOptions);
+                if (loaded[i] != null) {
                     Interlocked.Increment(ref count);
                 }
             } catch (Exception e) {
                 Logger.Warning("SpiralDB zone data {File} could not be read and was skipped: {Reason}",
-                    Logger.Args(Path.GetFileName(file), e.Message));
+                    Logger.Args(Path.GetFileName(files[i]), e.Message));
             }
         });
+
+        foreach (var zone in loaded) {
+            if (zone?.ZoneName is null) {
+                continue;
+            }
+
+            if (!target.TryGetValue(zone.ZoneName, out var existing)) {
+                target[zone.ZoneName] = zone;
+                continue;
+            }
+
+            foreach (var teleport in zone.Teleports ?? []) {
+                existing.Teleports.RemoveAll(t => t.TriggerName == teleport.TriggerName);
+                existing.Teleports.Add(teleport);
+            }
+        }
 
         return count;
     }

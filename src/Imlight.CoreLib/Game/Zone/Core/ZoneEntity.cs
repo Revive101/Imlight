@@ -38,7 +38,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -303,6 +303,13 @@ public class ZoneEntity(
             return;
         }
 
+        // Our spawner was despawned by a quest (ResDespawn).
+        if (message is ZONE_102_PROTOCOL.MSG_ENTITYDESPAWN) {
+            DeleteObject();
+
+            return;
+        }
+
         foreach (var component in _componentOrder) {
             DispatchToComponent(component, message);
         }
@@ -478,7 +485,9 @@ public class ZoneEntity(
             m_templateID = ActiveGameObject.m_templateID,
             m_zoneTagID = ActiveGameObject.m_zoneTagID,
             m_inactiveBehaviors = ActiveGameObject.m_inactiveBehaviors ?? [],
-            m_fScale = 1,
+            // The scale the zone data places the object at (a portcullis placed at 0.75 pokes through the walls at
+            // full size); 1 for an object that has none.
+            m_fScale = ActiveGameObject.m_fScale > 0 ? ActiveGameObject.m_fScale : 1,
             m_characterId = ActiveGameObject.m_globalID,
         };
 

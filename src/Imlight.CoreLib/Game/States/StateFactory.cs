@@ -35,6 +35,7 @@
  * Last Updated: 11/18/2026
  */
 
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Imcodec.ObjectProperty;
@@ -91,15 +92,21 @@ internal class StateFactory : RootDirectoryResourceSingleton<StateFactory>, IMem
     /// "StrangePortalClosing", which plays its closing and becomes "StrangePortalOff") ends in its last automatic
     /// state, any other state in itself. A state kept for a player (a dynamod) is kept as where it ends: built into
     /// the object or sent again on every return, its start would play the closing again, or hold the object there.
+    /// A quest should name the end state itself: the client refuses a state it has no transition to (the portal
+    /// goes from on to "StrangePortalOff", playing "StrangePortalClosing" on the way, never to the closing).
     /// </summary>
     /// <param name="stateName">The state.</param>
     /// <param name="setName">The object's state set, or null to look in every set: when sets that have the state
     /// disagree on where it ends, the state is kept as it is.</param>
-    internal static string SettledState(string stateName, string setName = null) {
-        if (string.IsNullOrEmpty(stateName)) {
-            return stateName;
-        }
+    internal static string SettledState(string stateName, string setName = null)
+        => string.IsNullOrEmpty(stateName)
+            ? stateName
+            : s_settledStates.GetOrAdd((stateName, setName ?? string.Empty), key => FindSettledState(key.State, setName));
 
+    // The answers of SettledState: they depend only on the state sets, loaded once.
+    private static readonly ConcurrentDictionary<(string State, string Set), string> s_settledStates = new();
+
+    private static string FindSettledState(string stateName, string setName) {
         IEnumerable<ObjStateSet> sets = setName is not null && GetStateSet(setName) is { } named
             ? [named]
             : s_objectStateSets.Values;

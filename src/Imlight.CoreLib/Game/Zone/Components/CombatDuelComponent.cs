@@ -251,6 +251,21 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
     }
 
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_JOINPLAYERSDUEL))]
+    private void ReceiveJoinPlayersDuel(ZONE_102_PROTOCOL.MSG_JOINPLAYERSDUEL message) {
+        // A creature the fight's trigger names (a boss's minion) joins the fight its player is in, wherever it stands.
+        if (!_isActive || IsPvPDuel || message.CreatureActor is null || message.CreatureObject is null) {
+            return;
+        }
+
+        // The trigger names who fights, so the sigil's enemy count for one player (two here) does not hold them out:
+        // only the four monster circles do. Chester and both his minions fight a lone wizard.
+        var playerIsHere = SubCircles.Any(x => x is not null && x.Occupied && x.ParticipantActor == message.PlayerActor);
+        if (playerIsHere && !IsParticipant(message.CreatureActor) && GetAvailableSubCircleTeamCreature() is not null) {
+            AddParticipant(message.CreatureObject, message.CreatureActor);
+        }
+    }
+
     private const string MONSTER_KILLED_EVENT = "Monster_Killed";
 
     internal void ZoneBroadcast(IMessage message) => Entity.ZoneRef.Tell(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
@@ -656,26 +671,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         _pvp?.MarkDisconnected(Sender);
 
-        // Handle this as if it were the flee action.
-        HandleFleeAction(subCircle);
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT))]
-    private void ReceiveQueryLogout(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT message) {
-        if (!_isActive) {
-            return;
-        }
-
-        // Find the sub circle that the client was in and remove them from the duel.
-        var subCircle = SubCircles.FirstOrDefault(x => x.ParticipantActor == Sender);
-        if (subCircle is null) {
-            return;
-        }
-
-        _pvp?.MarkDisconnected(Sender);
-
-        // Handle this as if it were the flee action.
-        HandleFleeAction(subCircle);
+        // The player confirmed the logout (only asking leaves them in the fight, as saying no must): they flee, but
+        // their session is closing, so no trip to the hub.
+        HandleFleeAction(subCircle, loggingOut: true);
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_DEFERREDMINIONSUMMON))]
@@ -1623,7 +1621,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
     }
 
-    private void HandleFleeAction(CombatDuelSubCircle caster) {
+    private void HandleFleeAction(CombatDuelSubCircle caster, bool loggingOut = false) {
         if (!_isActive) {
             return;
         }
@@ -1648,7 +1646,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
 
         // Inform the client that they've been removed from this duel.
-        var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT();
+        var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT { LoggingOut = loggingOut };
         actor.Tell(defeatMsg);
 
         caster.RemoveParticipant();
@@ -1757,9 +1755,6 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         // The duel has ended. Inform the clients of the result.
         var playersWin = AliveAndInDuelCreatureCount <= 0;
         var creaturesWin = AliveAndInDuelPlayerCount <= 0;
-
-        // A queued tutorial card grant must not leak into the next duel on this sigil.
-        _tutorialDirector.OnDuelEnded();
 
         RemovePlayersFromDuel();
 

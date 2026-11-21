@@ -125,6 +125,11 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
         _currentDuelActor = null;
         EquipMountSubtle();
 
+        // Quitting the game mid-duel: the client logs out from here.
+        if (message.LoggingOut) {
+            return;
+        }
+
         // We've fled or have been defeated in this duel. Send us back to the world hub.
         var hubMsg = new ZONE_102_PROTOCOL.MSG_SENDTOHUB();
         TellOtherServices(hubMsg);
@@ -308,14 +313,6 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
 
     [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT))]
     private void ReceiveClientDisconnect(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT message) {
-        if (_currentDuelActor != null) {
-            GetActiveWizard().IsInDuel = false;
-        }
-        _currentDuelActor?.Tell(message, SessionActor.ActorRef);
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT))]
-    private void ReceiveQueryLogout(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT message) {
         if (_currentDuelActor != null) {
             GetActiveWizard().IsInDuel = false;
         }

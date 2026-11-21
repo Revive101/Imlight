@@ -29,13 +29,13 @@
  * Supports dynamic object rendering based on player proximity.
  * MSG_NEWOBJECT creates an object in the client's world and MSG_REMOVEOBJECT removes it. An object that
  * comes back into range is sent again with MSG_NEWOBJECT, as live servers do: this client ignores
- * MSG_ADDOBJECT.
+ * MSG_ADDOBJECT. Objects a player can interact with are sent even when they draw nothing of their own.
  * 
  * TODO:
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/18/2026
+ * Last Updated: 12/01/2026
  */
 
 using System.Collections.Generic;
@@ -87,8 +87,15 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
 
     public static bool ShouldAttachToEntity(CoreTemplate template)
         => template is GameObjectTemplate gameObjectTemplate
-        && gameObjectTemplate.m_behaviors.Any(x => x is RenderBehaviorTemplate)
+        && (gameObjectTemplate.m_behaviors.Any(x => x is RenderBehaviorTemplate) || IsUnrenderedInteractable(gameObjectTemplate))
         || template is CombatSigilTemplate; // bug fix: combat sigil templtaes don't have any behaviors
+
+    // An object a player interacts with but that draws nothing of its own (a fountain's state object, standing on the
+    // fountain the zone draws) is still sent: the client offers no interaction with an object it does not hold. House
+    // doors and pet game rooms are sent by their own components.
+    private static bool IsUnrenderedInteractable(GameObjectTemplate template)
+        => template.m_behaviors.Any(x => x is InteractableBehaviorTemplate)
+        && !template.m_behaviors.Any(x => x is TeleportProximityBehaviorTemplate or PetGameBehaviorTemplate);
 
     public override void OnStart() {
         // A combat minion never distance-culls; it lives only for the duel. A summoned pet
@@ -431,8 +438,8 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         ObjectStateBehavior stateBehavior = null;
         List<uint> savedStates = null;
         if (initialState is not null && CoreObjectFactory.FindBehaviorInstance(clientObj, out stateBehavior)) {
-            // Built in where the state ends: a state that moves on by itself (the Strange Portal's closing, which
-            // Portal Remains leaves it in) would start the object at the beginning of its closing, not closed.
+            // Built in where the state ends: a state that moves on by itself (the Strange Portal's closing) would
+            // start the object at the beginning of its closing, not closed.
             initialState = StateFactory.SettledState(initialState, StateSetName(stateBehavior));
             savedStates = stateBehavior.m_stateList;
             stateBehavior.m_stateList = [StringHash.Compute(initialState)];

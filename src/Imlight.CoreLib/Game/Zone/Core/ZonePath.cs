@@ -81,6 +81,8 @@ public sealed class ZonePath : ZoneEntity {
     // SpawnObject is a record with value equality and m_active changes at runtime, so these are keyed by reference.
     private readonly Dictionary<SpawnObject, byte> _creatureCount = new(ReferenceEqualityComparer.Instance);
     private readonly List<IActorRef> _creatureActors = [];
+    // Which spawner put each creature out, so a ResDespawn of the spawner can remove them.
+    private readonly Dictionary<IActorRef, SpawnObject> _creatureSpawners = [];
     private readonly Dictionary<ulong, SpawnObject> _spawnObjectInfo = [];
     private readonly Dictionary<IActorRef, (SpawnObject Spawner, GID ObjectId, string Name)> _loadingCreatures = [];
     private readonly HashSet<SpawnObject> _defeatedInInstance = new(ReferenceEqualityComparer.Instance);
@@ -121,7 +123,10 @@ public sealed class ZonePath : ZoneEntity {
 
     [MessageHandler(typeof(IServerMessage))]
     protected override void ReceiveElse(IServerMessage message) {
-        if (message is ZONE_102_PROTOCOL.MSG_ZONEOBJECTLOADRESULTS or ZONE_102_PROTOCOL.MSG_ENTITYLOADTIMEOUT) {
+        // Every handler a message matches runs, this one too: a fight's named creatures are reached only by their
+        // own handlers, so not every creature on the path answers or joins.
+        if (message is ZONE_102_PROTOCOL.MSG_ZONEOBJECTLOADRESULTS or ZONE_102_PROTOCOL.MSG_ENTITYLOADTIMEOUT
+                    or ZONE_102_PROTOCOL.MSG_QUERYTAGGEDDUELTARGET or ZONE_102_PROTOCOL.MSG_PULLTAGGEDINTODUEL) {
             return;
         }
 
@@ -146,6 +151,31 @@ public sealed class ZonePath : ZoneEntity {
             actor.Forward(message);
         }
     }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_PULLTAGGEDINTODUEL))]
+    private void ReceivePullTaggedIntoDuel(ZONE_102_PROTOCOL.MSG_PULLTAGGEDINTODUEL message) {
+        foreach (var actor in CreaturesTagged(message.MonsterTags.Contains)) {
+            actor.Forward(message);
+        }
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_QUERYTAGGEDDUELTARGET))]
+    private void ReceiveQueryTaggedDuelTarget(ZONE_102_PROTOCOL.MSG_QUERYTAGGEDDUELTARGET message) {
+        // Forwarded, so the creature answers whoever asked.
+        foreach (var actor in CreaturesTagged(tag => string.Equals(tag, message.MonsterTag, StringComparison.OrdinalIgnoreCase))) {
+            actor.Forward(message);
+        }
+    }
+
+    /// <summary>
+    /// The loaded creatures whose spawner's zone tag a fight names: a creature has no tag of its own.
+    /// </summary>
+    private IEnumerable<IActorRef> CreaturesTagged(Func<string, bool> named)
+        => _creatureSpawners
+            .Where(x => !_loadingCreatures.ContainsKey(x.Key)
+                     && x.Value.m_spawnList?.Any(item => item?.m_objectInfo?.m_zoneTag is { } tag && named(tag.ToString())) == true)
+            .Select(x => x.Key)
+            .ToList();
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONEOBJECTLOADRESULTS))]
     private void ReceiveCreatureLoaded() {
@@ -174,6 +204,7 @@ public sealed class ZonePath : ZoneEntity {
             Logger.Args(nameof(CoreTemplate), creature.Name, OBJECT_CREATION_TIMEOUT_IN_MS));
 
         _creatureActors.Remove(message.Entity);
+        _creatureSpawners.Remove(message.Entity);
         _aggroOnLoad.Remove(message.Entity);
         _spawnObjectInfo.Remove(creature.ObjectId);
         SetCreatureCount(creature.Spawner, CreatureCount(creature.Spawner) - 1);
@@ -194,6 +225,7 @@ public sealed class ZonePath : ZoneEntity {
 
             _spawnObjectInfo.Remove(message.GameObjectID);
             _creatureActors.RemoveAll(x => x == Sender);
+            _creatureSpawners.Remove(Sender);
             if (_loadingCreatures.Remove(Sender)) {
                 Timers.Cancel(Sender);
             }
@@ -234,6 +266,32 @@ public sealed class ZonePath : ZoneEntity {
         }
 
         HandleCreatureSpawn(spawnObject, message);
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONEPATHDESPAWN))]
+    private void ReceiveCreatureDespawn(ZONE_102_PROTOCOL.MSG_ZONEPATHDESPAWN message) {
+        var index = _creatures.FindIndex(x => x.m_id == message.SpawnObjectID);
+        if (index < 0) {
+            return;
+        }
+
+        // Switch the spawner off, as ResSpawn with m_activate false does, then remove what it put out.
+        // Each creature's delete comes back through MSG_DELETEOBJECT, which gives its slot back.
+        var spawnObject = _creatures[index];
+        _deactivated.Add(spawnObject);
+        spawnObject.m_active = false;
+        Timers.Cancel(SpawnTimerKey(spawnObject, index));
+
+        var removed = 0;
+        foreach (var (actor, spawner) in _creatureSpawners.ToArray()) {
+            if (ReferenceEquals(spawner, spawnObject)) {
+                actor.Tell(new ZONE_102_PROTOCOL.MSG_ENTITYDESPAWN());
+                removed++;
+            }
+        }
+
+        Logger.Debug("Spawner {Spawner} ({Name}) in {Zone} despawned; removing {Count} creature(s).",
+            Logger.Args(message.SpawnObjectID, spawnObject.m_name, Zone.ZonePath, removed));
     }
 
     private void StartSpawnTimer(SpawnObject spawnObject, int index) {
@@ -314,6 +372,7 @@ public sealed class ZonePath : ZoneEntity {
             TimeSpan.FromMilliseconds(OBJECT_CREATION_TIMEOUT_IN_MS));
 
         _creatureActors.Add(creatureActor);
+        _creatureSpawners[creatureActor] = spawnObject;
         _spawnObjectInfo.Add(creatureObj.m_globalID, spawnObject);
         if (cause?.PlayerObject is not null && cause.PlayerActor is not null) {
             _aggroOnLoad[creatureActor] = new ZONE_102_PROTOCOL.MSG_PLAYERMOVE {

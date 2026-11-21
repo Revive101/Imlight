@@ -60,6 +60,8 @@ internal sealed class SocketListener : ReceiveActor, IDisposable {
     private const int DefaultTokenBucketMax = 1000;
     private const int DefaultTokenBucketPerSecond = 200;
     private const byte DefaultTokenBucketFailedAcquisitionLimit = 5;
+    private const int DefaultRequirementBucketMax = 20000;
+    private const int DefaultRequirementBucketPerSecond = 5000;
 
     private readonly int _bufferSize = ConfigurationManager.Settings["Advanced.SessionActorBufferSize"].AsInt();
     private readonly bool _closeOnSocketException = ConfigurationManager.Settings["Advanced.SessionActorCloseOnException"].AsBool();
@@ -70,6 +72,10 @@ internal sealed class SocketListener : ReceiveActor, IDisposable {
     private readonly Socket _socket;
     private readonly ushort _sessionid;
     private readonly TokenBucket _tokenBucket;
+    private readonly TokenBucket _requirementBucket = new(
+        ConfigurationManager.GetValue("Advanced.SessionRequirementBucketMax", DefaultRequirementBucketMax),
+        ConfigurationManager.GetValue("Advanced.SessionRequirementBucketPerSecond", DefaultRequirementBucketPerSecond));
+    private readonly Dictionary<string, int> _droppedMessages = [];
     private readonly MessageStreamDecoder _decoder;
     private readonly List<Type> _suppressedPackets = [
             typeof(GAME_5_PROTOCOL.MSG_CLIENTMOVE),
@@ -204,17 +210,24 @@ internal sealed class SocketListener : ReceiveActor, IDisposable {
             }
 
             foreach (var packet in packets) {
+                // Requirement questions come in bursts the size of the client's item and quest lists (finishing a
+                // quest with a level-up re-asks them all), so they have a bucket of their own.
+                var bucket = packet is GAME_5_PROTOCOL.MSG_REQASKSERVER ? _requirementBucket : _tokenBucket;
                 if (IsCriticalPacket(packet)) {
                     _tokenBucket.Spend();
-                } else if (!_tokenBucket.TryAcquire()) {
+                } else if (!bucket.TryAcquire()) {
+                    var droppedName = GetScopedMessageName(packet);
                     Logger.Debug("SessionActor {SessionId} is over its message rate limit; dropped {MessageName}.",
-                        Logger.Args(_sessionid, GetScopedMessageName(packet)));
+                        Logger.Args(_sessionid, droppedName));
+                    _droppedMessages[droppedName] = _droppedMessages.GetValueOrDefault(droppedName) + 1;
 
-                    var failedAcquisitionCount = _tokenBucket.GetFailedAcquisitionCount();
+                    var failedAcquisitionCount = bucket.GetFailedAcquisitionCount();
                     if (failedAcquisitionCount >= _tokenBucketFailedAcquisitionLimit) {
+                        // Which messages flooded in, so a client loop can be found without debug logging.
                         Logger.Warning("SessionActor {SessionId} sent too many messages too fast ({FailedAcquisitionCount} " +
-                                       "over the rate limit) and was disconnected.",
-                            Logger.Args(_sessionid, failedAcquisitionCount));
+                                       "over the rate limit, dropped: {Dropped}) and was disconnected.",
+                            Logger.Args(_sessionid, failedAcquisitionCount,
+                                string.Join(", ", _droppedMessages.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} x{kv.Value}"))));
                         DisposeAfterSocketEnded();
 
                         return;

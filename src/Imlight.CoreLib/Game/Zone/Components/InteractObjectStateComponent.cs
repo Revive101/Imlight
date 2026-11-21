@@ -38,11 +38,13 @@
  * A chest whose option runs a minigame result attaches too: ResMinigameHandler starts the game.
  * A wooden treasure chest never attaches: WoodenChestComponent owns it, and a second press-X entry would
  * make the client show the service menu instead of opening the chest.
+ * It asks the same interaction radius as InteractQuestSelectComponent, as the smallest radius of an
+ * object's services is the one used.
  *
  * TODO:
  *
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 12/03/2026
  */
 
 using System;
@@ -79,6 +81,8 @@ internal sealed class InteractObjectStateComponent(ZoneEntity entity)
         => template is GameObjectTemplate go
             && !WoodenChestComponent.IsTreasureChest(go)
             && GetStateOptions(go).Any(ChangesWorld);
+
+    public float DEFAULT_INTERACTION_RADIUS => InteractQuestSelectComponent.InteractionRadius(Entity.Template);
 
     public IEnumerable<ServiceOptionBase> GetServiceOptions(Wizard playerCharacter)
         => GetOfferedOptions(playerCharacter).Any()

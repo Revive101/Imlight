@@ -112,6 +112,10 @@ public sealed class ZoneTrigger(IActorRef zoneRef, Zone zone, Trigger trigger)
             var requirementsMet = RequirementDispatcher.EvaluateRequirements(TriggerData.m_requirements, context);
 
             if (!requirementsMet) {
+                if (!Logger.IsDebugEnabled) {
+                    return;
+                }
+
                 // Which requirements turned the player away (the list joins them with AND / OR, so not every one
                 // listed is needed); a tutorial stage check shows the stage the server has for the character.
                 var failed = TriggerData.m_requirements.m_requirements
@@ -141,6 +145,12 @@ public sealed class ZoneTrigger(IActorRef zoneRef, Zone zone, Trigger trigger)
         }
 
         results = WithoutNonLoopSelfPosts(results, TriggerData);
+
+        // A speech for the player holds off the duel of the creatures around them until it is over.
+        if (message.PlayerGameObject is not null && results?.m_results?.Any(r => r is ResActorDialog) == true) {
+            var waits = results.m_results.OfType<ResWait>().Sum(w => w.m_secondsToWait);
+            World.PendingSpeeches.Begin(message.PlayerGameObject.m_globalID.Full, waits);
+        }
 
         ResultDispatcher.ExecuteResults(Context, results, message.PlayerActor, message.PlayerGameObject,
                                        zoneActor: ZoneRef, triggerName: TriggerData.m_triggerName,

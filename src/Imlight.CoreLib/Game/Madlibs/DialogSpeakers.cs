@@ -35,7 +35,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -44,6 +44,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using Imcodec.Cryptography;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.CoreLib.Shared.Resources;
 
@@ -59,14 +60,77 @@ internal static class DialogSpeakers {
     /// <summary>
     /// The dialog as the client must get it: a persona line that names no speaker gets the
     /// persona NPC's name and, when it has none, its portrait. The template is left untouched.
+    /// The name is given both ways the client reads one: as the line's name override (a dialog shown
+    /// in play), and as retail quests do, a name format on the line plus the persona's NPC madlib block
+    /// on the dialog (the quest log's dialog review only reads this one).
     /// </summary>
     public static ActorDialog ForClient(ActorDialog dialog) {
         if (dialog?.m_dialogEntries is null || !dialog.m_dialogEntries.Any(NamesNoSpeaker)) {
             return dialog;
         }
 
-        return dialog with { m_dialogEntries = [.. dialog.m_dialogEntries.Select(WithSpeaker)] };
+        var madlibs = new List<ActorMadlib>(dialog.m_madlibs ?? []);
+        var entries = dialog.m_dialogEntries.Select(entry => WithSpeaker(entry, madlibs)).ToList();
+
+        return dialog with { m_dialogEntries = entries, m_madlibs = madlibs };
     }
+
+    /// <summary>
+    /// The dialog for the quest log's review. The review names a line's speaker only through its persona's NPC
+    /// madlib block, so a line that names its own speaker (a mob, an item handed over by the giver, a narrator)
+    /// is given a persona of its own, with a block naming it by its name override (a narrator: no name). Without one the review shows no
+    /// name, or keeps the previous line's. Only for the review: in play the client may look a persona up.
+    /// </summary>
+    public static ActorDialog ForReview(ActorDialog dialog) {
+        dialog = ForClient(dialog);
+        if (dialog?.m_dialogEntries is null) {
+            return dialog;
+        }
+
+        // A line with no picture (a narrator's) keeps the previous line's, as the client shows it in play (beside the
+        // NPC who spoke before it); the review shows a line's own picture only.
+        var previousPicture = string.Empty;
+        var pictured = dialog.m_dialogEntries.Select(entry => {
+            if (entry is not NPCDialogEntry line) {
+                return entry;
+            }
+
+            if (!string.IsNullOrEmpty(line.m_picture)) {
+                previousPicture = line.m_picture;
+
+                return entry;
+            }
+
+            return string.IsNullOrEmpty(previousPicture) ? entry : line with { m_picture = previousPicture };
+        }).ToList();
+
+        var madlibs = new List<ActorMadlib>(dialog.m_madlibs ?? []);
+        var entries = pictured.Select((entry, i) => {
+            // ForClient gave every NPC speaker a name format; a line still without one names its own speaker
+            // (a mob, an item handed over by the giver) by its name override, or no one (a narrator).
+            if (entry is not NPCDialogEntry line || !string.IsNullOrEmpty(line.m_nameSTKey)) {
+                return entry;
+            }
+
+            var name = string.IsNullOrEmpty(line.m_nameOverride) ? NO_NAME : (string) line.m_nameOverride;
+            var persona = $"QuestDialogReview_{i}{PERSONA_NAME_SUFFIX}";
+            madlibs.Add(NameBlock(persona, name, string.Empty, FIRST_ONLY_FORMAT));
+
+            return (ActorDialogEntry) (line with { m_personaName = persona, m_nameSTKey = FIRST_ONLY_FORMAT });
+        }).Select(Reviewable).ToList();
+
+        return dialog with { m_dialogEntries = entries, m_madlibs = madlibs };
+    }
+
+    /// <summary>
+    /// A review line marked as one the player was shown: the review leaves out every line whose m_meetsRequirements is
+    /// false, as much of the quest data has it. Retail's server sets it on the lines it sends. A line with requirements
+    /// of its own keeps the data's value (no quest line has any).
+    /// </summary>
+    private static ActorDialogEntry Reviewable(ActorDialogEntry entry)
+        => entry is null || entry.m_meetsRequirements || entry.m_requirements?.m_requirements is { Count: > 0 }
+            ? entry
+            : entry with { m_meetsRequirements = true };
 
     /// <summary>
     /// True when the NPC speaks the line: by persona when both have one, else by template id.
@@ -123,7 +187,14 @@ internal static class DialogSpeakers {
            && string.IsNullOrEmpty(npcEntry.m_nameSTKey)
            && string.IsNullOrEmpty(npcEntry.m_nameOverride);
 
-    private static ActorDialogEntry WithSpeaker(ActorDialogEntry entry) {
+    // The name of a review line with no speaker (a narrator line): a blank. The client shows a string key whose
+    // text is empty as the key itself.
+    private const string NO_NAME = " ";
+
+    private const string FIRST_ONLY_FORMAT = "NPCFormats_First_Only";
+    private const string FIRST_LAST_FORMAT = "NPCFormats_First_Last";
+
+    private static ActorDialogEntry WithSpeaker(ActorDialogEntry entry, List<ActorMadlib> madlibs) {
         if (!NamesNoSpeaker(entry)) {
             return entry;
         }
@@ -135,11 +206,53 @@ internal static class DialogSpeakers {
             return entry;
         }
 
+        var format = AddNameBlock(madlibs, npcEntry.m_personaName, speaker.m_displayName);
+
         return npcEntry with {
             m_nameOverride = speaker.m_displayName,
+            m_nameSTKey = format,
             m_picture = string.IsNullOrEmpty(npcEntry.m_picture) ? speaker.m_sIcon : npcEntry.m_picture,
         };
     }
+
+    /// <summary>
+    /// Adds the persona's NPC madlib block to the dialog's madlibs, as retail quests carry it: indexed by the
+    /// hash of the persona name, with the name's parts. A name the client has no separate first and last name
+    /// strings for is the first name, whole.
+    /// </summary>
+    /// <returns>The name format for the persona's lines.</returns>
+    private static string AddNameBlock(List<ActorMadlib> madlibs, string personaName, string displayName) {
+        var (firstName, lastName) = Locale.GetEnglishNameKeys(displayName);
+        if (string.IsNullOrEmpty(firstName) && string.IsNullOrEmpty(lastName)) {
+            (firstName, lastName) = (displayName ?? string.Empty, string.Empty);
+        }
+
+        var format = string.IsNullOrEmpty(lastName) ? FIRST_ONLY_FORMAT : FIRST_LAST_FORMAT;
+        var block = NameBlock(personaName, firstName, lastName, format);
+        if (!madlibs.Any(madlib => madlib?.m_index == block.m_index)) {
+            madlibs.Add(block);
+        }
+
+        return format;
+    }
+
+    /// <summary>
+    /// A persona's NPC madlib block, as retail dialogs carry it: indexed by the hash of the persona name.
+    /// </summary>
+    private static ActorMadlib NameBlock(string personaName, string firstName, string lastName, string format)
+        => new() {
+            m_index = StringHash.Compute(personaName),
+            m_madlibBlock = new MadlibBlock {
+                m_blockToken = "NPC",
+                m_madlibs = [
+                    new MadlibArgT_ByteString { m_madlibToken = "FIRSTNAME", m_madlibArgument = firstName },
+                    new MadlibArgT_ByteString { m_madlibToken = "LASTNAME", m_madlibArgument = lastName },
+                    new MadlibArgT_ByteString { m_madlibToken = "TITLE", m_madlibArgument = string.Empty },
+                    new MadlibArgT_ByteString { m_madlibToken = "NICKNAME", m_madlibArgument = string.Empty },
+                    new MadlibArgT_ByteString { m_madlibToken = "FULLNAME", m_madlibArgument = format },
+                ],
+            },
+        };
 
     private static GameObjectTemplate FindSpeaker(string personaName)
         => s_speakerByPersona.GetOrAdd(personaName, ResolveSpeaker);

@@ -163,6 +163,12 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MessageOrder => 15;
         public byte ServiceID => 106;
 
+        /// <summary>
+        /// The player left the duel by quitting the game: they log out where they are, not sent to the world hub,
+        /// whose zone change would cut the logout short.
+        /// </summary>
+        public bool LoggingOut;
+
     }
 
     public sealed class MSG_COMBATWIN : IServerMessage {

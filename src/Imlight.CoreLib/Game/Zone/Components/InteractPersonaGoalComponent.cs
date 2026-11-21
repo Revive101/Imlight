@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 12/02/2026
  */
 
 using System;
@@ -68,7 +68,6 @@ internal sealed class InteractPersonaGoalComponent(ZoneEntity entity)
 
     private const string COMPLETE_NPC_ICON = "Complete";
     private const double WIZBANG_UPDATE_INTERVAL_SECONDS = 1.0;
-    private const float QUEST_COMPLETION_TRANSITION_DELAY_MS = 1500f;
 
     public string ServiceName => "QuestPersonaGoalService";
     public string NpcIcon => "";
@@ -229,25 +228,16 @@ internal sealed class InteractPersonaGoalComponent(ZoneEntity entity)
             return;
         }
 
-        var reinteractMsg = new QUEST_MESSAGES_52_PROTOCOL.MSG_INTERACTNPC {
-            GlobalID = Entity.ActiveGameObject.m_nMobileID,
-            ServiceName = "",
-            Reinteract = 2,
-            ServiceIndex = 0,
-            RequestedSigilMode = 0
-        };
-        playerActor.Tell(reinteractMsg);
-
+        // The offer's reinteract refreshes the NPC's options itself. A blank MSG_INTERACTNPC here would reach the
+        // InteractService as a shop closing, which puts the player back in the normal state and ends the dialog.
         var delayedQuestOfferMsg = new ZONE_102_PROTOCOL.MSG_TRIGGERSEAMLESSTRANSITION {
             PlayerActor = playerActor,
             PlayerCharacter = playerCharacter,
             PlayerObject = playerObject
         };
 
-        Timers.StartSingleTimer(
-            "delayed_quest_offer",
-            delayedQuestOfferMsg,
-            TimeSpan.FromMilliseconds(QUEST_COMPLETION_TRANSITION_DELAY_MS));
+        // At once: the hand-in dialog has just closed, and any wait lets the camera pull back before the offer.
+        Self.Tell(delayedQuestOfferMsg);
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_TRIGGERSEAMLESSTRANSITION))]
@@ -310,9 +300,11 @@ internal sealed class InteractPersonaGoalComponent(ZoneEntity entity)
     }
 
     private (PersonaGoalTemplate Goal, ulong QuestId, ulong GoalId)? FindActivePersonaGoal(Wizard wizard) {
-        // Find any of the player's current quests that have cached persona goals for this NPC.
+        // Find any of the player's current quests that have cached persona goals for this NPC, mainline ones first:
+        // an NPC who is the goal of a main quest and a side quest at once speaks the main story's lines first.
         var relevantQuests = wizard.QuestBehavior.CurrentQuestInstances
             .Where(q => _personaGoalsByQuest.ContainsKey(q.QuestName))
+            .OrderByDescending(q => QuestTemplateCollection.GetQuestByName(q.QuestName)?.m_mainline == true)
             .ToList();
 
         // Then, check if any of those goals are active and can be completed with this NPC.

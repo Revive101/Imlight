@@ -20,6 +20,7 @@ using System;
 using System.Collections.Generic;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
+using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.World;
 
 namespace Imlight.CoreLib.Game.DropTables;
@@ -71,6 +72,24 @@ public static class DropTableConverter {
         foreach (var itemResult in dropResult.Items) {
             if (!string.IsNullOrEmpty(itemResult.ItemId)) {
                 if (TryParseItemId(itemResult.ItemId, out var itemGid)) {
+                    // A drop table lists a treasure card (or a spell it teaches) among its items, by its spell
+                    // template; granting moves it to the cards, but a rolled preview (the quest log's rewards) has it
+                    // here still. Sent as an item, the client finds no item by that id and shows nothing.
+                    if (CoreObjectFactory.GetCoreTemplate(itemGid) is SpellTemplate spell) {
+                        lootItems.Add(spell.m_Treasure
+                            ? new TreasureCardLootInfo {
+                                m_lootType = LOOT_TYPE.LOOT_TYPE_TREASURE_CARD,
+                                m_spellID = (uint) itemGid,
+                                m_numItems = itemResult.Quantity,
+                            }
+                            : new AddSpellLootInfo {
+                                m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
+                                m_spellID = (uint) itemGid,
+                            });
+
+                        continue;
+                    }
+
                     lootItems.Add(new ItemLootInfo {
                         m_lootType = LOOT_TYPE.LOOT_TYPE_ITEM,
                         m_itemID = itemGid,

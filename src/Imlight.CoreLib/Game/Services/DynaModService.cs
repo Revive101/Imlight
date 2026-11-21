@@ -34,7 +34,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/18/2026
+ * Last Updated: 11/28/2026
  */
 
 using System.Collections.Generic;
@@ -62,6 +62,7 @@ internal class DynaModService(SessionActor sessionActor) : MessageService(sessio
     private const int SENTINEL_INDEX = 1;
 
     private const string ShowObjectState = "On";
+    private const string HideObjectState = "Off";
 
     private int _addIndex = 1;
 
@@ -124,7 +125,7 @@ internal class DynaModService(SessionActor sessionActor) : MessageService(sessio
         }
 
         var zoneName = message.DynaMod.m_zoneName;
-        var dynaModClientTag = message.DynaMod.m_dynaModClientTag;
+        string dynaModClientTag = message.DynaMod.m_dynaModClientTag;
         string dynaModState = message.DynaMod.m_dynaModState;
         if (message.DynaMod.m_bShowsObject && string.IsNullOrEmpty(dynaModState)) {
             dynaModState = ShowObjectState;
@@ -179,12 +180,28 @@ internal class DynaModService(SessionActor sessionActor) : MessageService(sessio
     [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_REMOVEDYNAMOD))]
     private void ReceiveRemoveDynaMod(CHARACTER_103_PROTOCOL.MSG_REMOVEDYNAMOD message) {
         var wizard = GetActiveWizard();
-        var dynaModClientTag = message.DynaMod.m_dynaModClientTag;
+        string dynaModClientTag = message.DynaMod.m_dynaModClientTag;
+        var hidObject = wizard.DynamodSet?.Dynamods?.Any(d => dynaModClientTag.Equals(d.ClientTag, System.StringComparison.OrdinalIgnoreCase)
+                                                            && (string.IsNullOrEmpty(d.ModState) || d.ModState.Equals(HideObjectState, System.StringComparison.OrdinalIgnoreCase))) == true;
 
         // A mod taken away by the server (not echoed from the client) must leave the client's list too.
-        if (wizard.RemoveDynamod(dynaModClientTag) && message.ContextActor is not null
-            && BuildUpdateAll(wizard.GameObjectID, wizard.DynamodSet?.Dynamods ?? []) is { } updateMsg) {
+        if (!wizard.RemoveDynamod(dynaModClientTag) || message.ContextActor is null) {
+            return;
+        }
+
+        if (BuildUpdateAll(wizard.GameObjectID, wizard.DynamodSet?.Dynamods ?? []) is { } updateMsg) {
             SendToSocket(updateMsg);
+        }
+
+        // The zone never sent this player an object the mod hid, and the client does not bring it back for the list
+        // alone: spawn it for them now, as a quest's mod that shows an object does.
+        if (hidObject) {
+            ZoneBroadcastNoPlayers(new ZONE_102_PROTOCOL.MSG_ENTERSTATE {
+                ObjectName = dynaModClientTag,
+                StateName = ShowObjectState,
+                ExclusiveToSender = true,
+                Sender = SessionActor.ActorRef
+            });
         }
     }
 

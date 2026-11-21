@@ -761,6 +761,12 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
         /// </summary>
         public ulong HouseLotGid => HouseEntry?.LotGid ?? 0;
 
+        /// <summary>A zone trigger's teleport (a door): one out of a dungeon is confirmed by the client first.</summary>
+        public bool FromTrigger;
+
+        /// <summary>The client confirmed leaving the dungeon (MSG_EXITCONFIRMTELEPORT).</summary>
+        public bool ExitConfirmed;
+
     }
 
     /// <summary>
@@ -914,6 +920,29 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
         public CoreObject PlayerObject;
         public IActorRef PlayerActor;
         public Wizard PlayerWizard;
+    }
+
+    /// <summary>
+    /// ResDespawn by spawner: the path holding spawner <see cref="SpawnObjectID"/> switches it off and
+    /// removes every creature it put out.
+    /// </summary>
+    public sealed class MSG_ZONEPATHDESPAWN : IServerMessage {
+
+        public byte MessageOrder { get; } = 104;
+        public byte ServiceID { get; } = 102;
+
+        public uint SpawnObjectID;
+
+    }
+
+    /// <summary>
+    /// Sent by a zone path to one of the creatures it spawned: remove yourself from the zone.
+    /// </summary>
+    public sealed class MSG_ENTITYDESPAWN : IServerMessage {
+
+        public byte MessageOrder { get; } = 105;
+        public byte ServiceID { get; } = 102;
+
     }
 
     public sealed class MSG_ENTERSTATE : IServerMessage {
@@ -1213,6 +1242,12 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
 
         public string ZoneName;
 
+        /// <summary>
+        /// Sent by the zone itself after standing empty: the container keeps a zone a dungeon run holds
+        /// (<see cref="World.DungeonRuns"/>).
+        /// </summary>
+        public bool Idle;
+
     }
 
     /// <summary>
@@ -1250,6 +1285,10 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
 
         public byte MessageOrder { get; } = 72;
         public byte ServiceID { get; } = 102;
+
+        /// <summary>The zone was let go (its dungeon run ended, or a sigil room that is no dungeon): with players
+        /// still in it, it drops as soon as the last of them leaves.</summary>
+        public bool Released;
 
     }
 
@@ -1596,6 +1635,78 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
 
         public byte MessageOrder { get; } = 103;
         public byte ServiceID { get; } = 102;
+
+    }
+
+    /// <summary>
+    /// Sent by a session (through the game server and game world) to the instance container of
+    /// <see cref="OwnerCharId"/> when a dungeon resets: each of the zones that stands empty is dropped, so the
+    /// next visit builds it fresh. A zone someone is still in stays.
+    /// </summary>
+    public sealed class MSG_RELEASEDUNGEONZONES : IServerMessage {
+
+        public byte MessageOrder { get; } = 108;
+        public byte ServiceID { get; } = 102;
+
+        public ulong OwnerCharId;
+        public string[] ZoneNames = [];
+
+    }
+
+    /// <summary>
+    /// Server-internal: a fight a zone trigger starts (<c>ResInitiateCombat</c>) names the creatures that fight
+    /// together by their spawners' zone tags, wherever they stand. Broadcast to the paths, which pass it to the
+    /// creatures they spawned with one of those tags; each then asks to join the fight <see cref="PlayerActor"/> is in.
+    /// </summary>
+    public sealed class MSG_PULLTAGGEDINTODUEL : IServerMessage {
+
+        public byte MessageOrder { get; } = 109;
+        public byte ServiceID { get; } = 102;
+
+        public HashSet<string> MonsterTags = new(StringComparer.OrdinalIgnoreCase);
+        public IActorRef PlayerActor;
+
+    }
+
+    /// <summary>
+    /// Server-internal: broadcast to the sigils by a creature named in <see cref="MSG_PULLTAGGEDINTODUEL"/>. The
+    /// sigil whose fight holds <see cref="PlayerActor"/> seats the creature, if a monster circle is free.
+    /// </summary>
+    public sealed class MSG_JOINPLAYERSDUEL : IServerMessage {
+
+        public byte MessageOrder { get; } = 110;
+        public byte ServiceID { get; } = 102;
+
+        public IActorRef PlayerActor;
+        public IActorRef CreatureActor;
+        public CoreObject CreatureObject;
+
+    }
+
+    /// <summary>
+    /// Server-internal: a fight a zone trigger starts asks for the creature it names first (Chester Droors, before
+    /// his minions), wherever it stands, to start the fight with. Broadcast to the paths and forwarded, so the creature
+    /// answers the asker with <see cref="MSG_QUERYNEARESTDUELTARGETRSP"/>; a defeated one stays silent.
+    /// </summary>
+    public sealed class MSG_QUERYTAGGEDDUELTARGET : IServerMessage {
+
+        public byte MessageOrder { get; } = 111;
+        public byte ServiceID { get; } = 102;
+
+        public string MonsterTag;
+
+    }
+
+    /// <summary>
+    /// Server-internal: a zone's trigger supervisor, to itself, once a player who just joined has settled in (their
+    /// EnterZone ran) or waited long enough; the volume events held for them since they joined are let through.
+    /// </summary>
+    public sealed class MSG_RELEASEARRIVALEVENTS : IServerMessage {
+
+        public byte MessageOrder { get; } = 112;
+        public byte ServiceID { get; } = 102;
+
+        public IActorRef PlayerActor;
 
     }
 

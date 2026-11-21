@@ -31,12 +31,14 @@
  * A usage goal's client tags name the object, or a goal tag of one of its interact
  * options (Ddl_WC_DarkCave_Bubble1 on WC_DarkCave_Bubble1), or a global registry entry the option's
  * results remove (a staff whose use removes the entry its goal names).
+ * An object that draws nothing of its own is a click target laid over scenery (the middle of a fountain the
+ * zone draws), which a player can only stand beside, so it is offered from further away.
  *
  * TODO:
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 12/03/2026
  */
 
 using System;
@@ -49,6 +51,7 @@ using Imlight.CoreLib.Game.Madlibs;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.Zone.Core;
 using Imlight.CoreLib.Shared.Packets;
+using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
@@ -60,12 +63,30 @@ internal sealed class InteractQuestSelectComponent(ZoneEntity entity)
     public string ServiceName => "Interact";
     public string NpcIcon { get; private set; } = null;
     public string NpcNameKey { get; private set; } = null;
-    public string NpcTextKey => "GUI_ChestInteract"; // TODO: Presumably the same for all quest interactables?
-                                                     // Come back to this. If we don't see a problem, leave as is and mark as complete.
+    // The object's own prompt ("Press X to Collect" on a quest object), else the chest's "Press X to Open". It is shown
+    // as the client writes it: not every quest object can be clicked, so no mouse icon is added.
+    public string NpcTextKey => (Entity.Template as GameObjectTemplate)?.m_behaviors?
+        .OfType<InteractableBehaviorTemplate>()
+        .Select(b => b.m_interactTextOverride)
+        .FirstOrDefault(text => !string.IsNullOrEmpty(text)) ?? DEFAULT_TEXT_KEY;
+    private const string DEFAULT_TEXT_KEY = "GUI_ChestInteract";
     public WizBangs WizBang => WizBangs.None;
     public string StateName => null;
     public string InteractWizBang => null;
     public string DisplayKey => null;
+
+    public float DEFAULT_INTERACTION_RADIUS => InteractionRadius(Entity.Template);
+
+    // A fountain's target stands at the middle of a basin a player can come no nearer than its rim, 540 or more away.
+    private const float UNRENDERED_INTERACTION_RADIUS = 700.0f;
+    private const float INTERACTION_RADIUS = 300.0f;
+
+    /// <summary>
+    /// How near a player comes to be offered the object: further for one that draws nothing of its own. Every service
+    /// the object has must ask the same, as the smallest one asked for is used.
+    /// </summary>
+    internal static float InteractionRadius(CoreTemplate template)
+        => DrawsNothing(template) ? UNRENDERED_INTERACTION_RADIUS : INTERACTION_RADIUS;
 
     private readonly Dictionary<string, List<GoalTemplate>> _usageGoalsByQuest = [];
     private bool _goalsSpanSeveralZones;
@@ -123,6 +144,19 @@ internal sealed class InteractQuestSelectComponent(ZoneEntity entity)
                     _usageGoalsByQuest[qTemplate.m_questName] = goalList;
                 }
                 goalList.Add(goal);
+            }
+        }
+
+        // An object with no icon or name of its own (a flower to pick) takes its goal's picture and target name, so its
+        // prompt is not left without them.
+        var firstGoal = _usageGoalsByQuest.Values.SelectMany(goals => goals).FirstOrDefault();
+        if (firstGoal is not null) {
+            if (string.IsNullOrEmpty(NpcIcon) && !string.IsNullOrEmpty(firstGoal.m_displayImage1)) {
+                NpcIcon = firstGoal.m_displayImage1;
+            }
+
+            if (string.IsNullOrEmpty(NpcNameKey) && !string.IsNullOrEmpty(firstGoal.m_tallyCounter?.m_descriptor)) {
+                NpcNameKey = firstGoal.m_tallyCounter.m_descriptor;
             }
         }
 
@@ -270,6 +304,10 @@ internal sealed class InteractQuestSelectComponent(ZoneEntity entity)
                && goalProgress.CurrentProgress > -1
                && goalProgress.CurrentProgress != int.MaxValue
                && (goalName == null || goalProgress.GoalName == goalName);
+
+    private static bool DrawsNothing(CoreTemplate template)
+        => !template.m_behaviors.Any(b => b is RenderBehaviorTemplate render && !string.IsNullOrEmpty(render.m_assetName)
+                                          || b is AnimationBehaviorTemplate animation && !string.IsNullOrEmpty(animation.m_assetName));
 
     private static bool HasBehavior(CoreTemplate template, string behaviorName)
         => template.m_behaviors.Any(x => x is not null && x.m_behaviorName == behaviorName);

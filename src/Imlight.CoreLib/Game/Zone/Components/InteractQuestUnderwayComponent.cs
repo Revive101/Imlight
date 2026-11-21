@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/01/2026
  */
 
 using System;
@@ -55,8 +55,9 @@ namespace Imlight.CoreLib.Game.Zone.Components;
 
 internal class PlayerQuestUnderwayState {
 
-    public bool HasUnderwayQuest { get; set; }
-    public QuestTemplate UnderwayQuest { get; set; }
+    public bool HasUnderwayQuest => UnderwayQuests.Count > 0;
+    // Every quest of this NPC's that the player has underway, mainline ones first: one menu entry each.
+    public List<QuestTemplate> UnderwayQuests { get; } = [];
     public DateTime LastUpdated { get; set; }
 
 }
@@ -98,6 +99,8 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
         return QuestTemplateCollection
             .GetAllQuests()
             .Where(x => x?.m_dialogList is ActorDialogList)
+            // A dungeon's quest has no giver: its Prep lines are its bosses' words on entering, for the review.
+            .Where(x => !DungeonQuestIndex.IsDungeonQuest(x.m_questName))
             .Any(quest => {
                 var dialogList = quest.m_dialogList as ActorDialogList;
                 var prepDialogEntry = dialogList.m_dialogs.FirstOrDefault(de => de.m_dialogTag == "Prep");
@@ -121,15 +124,14 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
         // The memento wizbang tick reads this property; refresh it from live state.
         WizBang = state.HasUnderwayQuest ? WizBangs.UnfinishedQuest : WizBangs.None;
 
-        if (!state.HasUnderwayQuest || state.UnderwayQuest == null) {
-            yield break;
+        // One entry per quest underway, so the client shows a menu to pick from when there is more than one.
+        foreach (var quest in state.UnderwayQuests) {
+            yield return new PrepEntry {
+                m_displayKey = quest.m_questTitle,
+                m_iconKey = PREP_NPC_ICON,
+                m_serviceName = ServiceName,
+            };
         }
-
-        yield return new PrepEntry {
-            m_displayKey = state.UnderwayQuest.m_questTitle,
-            m_iconKey = PREP_NPC_ICON,
-            m_serviceName = ServiceName,
-        };
     }
 
     public override void OnStart() {
@@ -140,7 +142,8 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
             .ToList();
 
         foreach (var questTemplate in questTemplates) {
-            if (questTemplate.m_dialogList is not ActorDialogList dialogList) {
+            if (questTemplate.m_dialogList is not ActorDialogList dialogList
+                || DungeonQuestIndex.IsDungeonQuest(questTemplate.m_questName)) {
                 continue;
             }
 
@@ -151,7 +154,10 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
             }
         }
 
-        _givesQuests.Sort((a, b) => string.Compare(a.m_questTitle, b.m_questTitle, StringComparison.Ordinal));
+        // Mainline quests first, so the main story's reminder heads the menu.
+        _givesQuests.Sort((a, b) => a.m_mainline != b.m_mainline
+            ? b.m_mainline.CompareTo(a.m_mainline)
+            : string.Compare(a.m_questTitle, b.m_questTitle, StringComparison.Ordinal));
     }
 
     public override void OnPlayerJoin(CoreObject playerObj, IActorRef playerActor, Wizard playerWizard) {
@@ -186,8 +192,9 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
 
     public void OnServiceInteraction(IActorRef playerActor, Wizard playerCharacter, CoreObject playerObject, uint serviceOptionIndex) {
         var state = GetOrUpdatePlayerState(playerCharacter);
-        if (state.HasUnderwayQuest && state.UnderwayQuest != null) {
-            ShowQuestUnderwayDialog(playerActor, state.UnderwayQuest);
+        if (state.HasUnderwayQuest) {
+            var index = (int) Math.Min(serviceOptionIndex, (uint) state.UnderwayQuests.Count - 1);
+            ShowQuestUnderwayDialog(playerActor, state.UnderwayQuests[index]);
         }
     }
 
@@ -210,10 +217,7 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
 
             // Only show underway wizbang if player has the quest but hasn't completed it.
             if (hasQuest && !hasCompleted) {
-                state.HasUnderwayQuest = true;
-                state.UnderwayQuest = quest;
-
-                break; // Take the first underway quest.
+                state.UnderwayQuests.Add(quest);
             }
         }
 
