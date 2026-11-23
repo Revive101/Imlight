@@ -23,6 +23,7 @@ using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.MessageLayer.Generated;
 using Imlight.Common;
+using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.Player;
@@ -74,19 +75,26 @@ internal static class SpellTeacher {
             SpellID = (int) spellTemplateId,
         });
 
+        // A badge for knowing spells ("Learn all the Balance spells up to Level 50") may be earned now.
+        playerActor.Tell(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Recheck });
+
         return SpellTeachResult.Learned;
     }
+
+    /// <summary>
+    /// True when the wizard can pay for a cantrip and has the rank it needs: its gold cost (the template's m_baseCost)
+    /// and its trainer entry's Level as a cantrip rank. The trainer window and the purchase both ask this.
+    /// </summary>
+    internal static bool MeetsCantripTerms(Wizard wizard, int entryLevel, CantripsSpellTemplate cantrip)
+        => wizard.GameStats.m_cantripLevel >= entryLevel && wizard.GameStats.m_currentGold >= cantrip.m_baseCost;
 
     /// <summary>
     /// Shows the client's loot window listing spells just learned ("You learned: ..." in the chat), for spells taught
     /// outside a quest's rewards: those a quest teaches as it is accepted.
     /// </summary>
     internal static void AnnounceLearned(IActorRef playerActor, Wizard wizard, IEnumerable<uint> spellTemplateIds) {
-        var lootList = new LootInfoList {
-            m_loot = [.. spellTemplateIds.Select(id => (LootInfo) LootInfo(id))],
-            m_goldInfo = null,
-            m_lootRarityList = new LootRarityList { m_loot = [] },
-        };
+        var lootList = DropTableConverter.CreateEmpty();
+        lootList.m_loot = [.. spellTemplateIds.Select(LootInfo)];
         if (!new ObjectSerializer(Versionable: false).Serialize(lootList, 4, out var serialized)) {
             Logger.Error("Failed to serialize the learned-spells loot list.");
 

@@ -70,8 +70,9 @@ internal static class BadgeView {
         }
 
         foreach (var key in state.Counters.Where(c => c.Value > 0).Select(c => c.Key)) {
+            // A badge with no target has no progress to show, so it appears only once earned.
             var firstIncomplete = catalog.GetFamily(key).FirstOrDefault(d => !IsComplete(state, d));
-            if (firstIncomplete is not null) {
+            if (firstIncomplete is { Max: > 0 }) {
                 held.Add(firstIncomplete.Id);
             }
         }

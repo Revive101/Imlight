@@ -41,6 +41,7 @@ using System.Linq;
 using Akka.Actor;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Spells;
 using Imlight.CoreLib.Game.Badges;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.Zone.Core;
@@ -126,9 +127,8 @@ internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityCo
                 // The client's cantrip training window keeps this flag (it checks the option's requirements only when
                 // it is set), so it must already answer for the badges the purchase needs, or Train can be pressed
                 // for a cantrip the server then refuses.
-                newBase.m_bCanTrain = wizard.GameStats.m_currentGold >= cantrip.m_baseCost
-                    && wizard.GameStats.m_cantripLevel >= SpellInventory[i].Level
-                    && !BadgeGate.Blocks(cantrip.m_purchaseRequirements, SpellInventory[i].TemplateID, null, null, wizard, ZoneActor, enforceUnearnable: true);
+                newBase.m_bCanTrain = SpellTeacher.MeetsCantripTerms(wizard, SpellInventory[i].Level, cantrip)
+                    && !BadgeGate.Blocks(cantrip.m_purchaseRequirements, null, null, wizard, ZoneActor);
                 newBase.m_failedRequirement = null;
                 newServiceOptions.Add(newBase);
                 continue;
