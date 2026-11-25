@@ -89,6 +89,28 @@ internal sealed class WizardReagentCollection {
     }
 
     /// <summary>
+    /// Saves a reagent stack as the player's reagent bag holds it: its stored quantity becomes the stack's, or it is
+    /// stored if it is not yet. One save however many units were added to the stack.
+    /// </summary>
+    /// <param name="reagent">The player's reagent stack.</param>
+    public static void SaveReagentStack(ClientReagentItem reagent) {
+        using var session = s_store.OpenSession();
+
+        // Waits for the index, so a stack stored a moment ago is found too.
+        var stored = session.Query<ClientReagentItem>(collectionName: CollectionName)
+            .Customize(query => query.WaitForNonStaleResults())
+            .FirstOrDefault(x => x.m_characterId == reagent.m_characterId && x.m_templateID == reagent.m_templateID);
+        if (stored is not null) {
+            stored.m_quantity = reagent.m_quantity;
+        } else {
+            session.Store(reagent);
+            session.Advanced.GetMetadataFor(reagent)[Raven.Client.Constants.Documents.Metadata.Collection] = CollectionName;
+        }
+
+        session.SaveChanges();
+    }
+
+    /// <summary>
     /// Updates a reagent in the WizardReagent collection for a specific player.
     /// </summary>
     /// <param name="reagent">The updated reagent to be saved.</param>

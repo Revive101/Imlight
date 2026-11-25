@@ -76,8 +76,9 @@ public class ServerAlchemyBehavior : IClientBehaviorProvider<ClientAlchemyBehavi
     /// Removes a reagent from the player's reagent bag based on its unique identifier.
     /// </summary>
     /// <param name="reagentId">The unique identifier of the reagent to be removed.</param>
+    /// <param name="count">How many units to remove, 1 when left out.</param>
     /// <returns><c>true</c> if the reagent was successfully removed; otherwise, <c>false</c>.</returns>
-    public bool RemoveReagent(ulong reagentId, out ClientReagentItem updatedReagent) {
+    public bool RemoveReagent(ulong reagentId, out ClientReagentItem updatedReagent, int count = 1) {
         Reagents ??= [];
         ReagentItemIds ??= [];
         updatedReagent = null;
@@ -91,7 +92,7 @@ public class ServerAlchemyBehavior : IClientBehaviorProvider<ClientAlchemyBehavi
             return false;
         }
 
-        reagent.m_quantity--;
+        reagent.m_quantity -= count;
         updatedReagent = reagent;
 
         if (reagent.m_quantity <= 0) {
@@ -142,6 +143,13 @@ public class ServerAlchemyBehavior : IClientBehaviorProvider<ClientAlchemyBehavi
     /// <returns><c>true</c> if the reagent stack has enough space; otherwise, <c>false</c>.</returns>
     public bool HasReagentSpace(ulong templateId, int count = 1)
         => count >= 0 && (GetReagent(templateId)?.m_quantity ?? 0) + count <= s_maxReagentStackAllowed;
+
+    /// <summary>
+    /// How many more units of a reagent its stack has room for.
+    /// </summary>
+    /// <param name="templateId">The template ID of the reagent.</param>
+    public int ReagentRoom(ulong templateId)
+        => Math.Max(0, s_maxReagentStackAllowed - (GetReagent(templateId)?.m_quantity ?? 0));
 
     public ClientAlchemyBehavior GetClientBehaviorInstance() => new() {
         m_reagentBag = new ObjectBag() {

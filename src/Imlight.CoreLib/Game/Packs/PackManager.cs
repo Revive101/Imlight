@@ -282,34 +282,8 @@ public static class PackManager {
         });
     }
 
-    private static void GrantPetSnack(IActorRef sessionActorRef, Wizard wizard, uint snackTemplateId) {
-        if (!wizard.AddSnack(snackTemplateId, out var snackItem)) {
-            Logger.Warning("Could not add pet snack {0} to snack bag.", Logger.Args(snackTemplateId));
-            return;
-        }
-
-        if (!s_coreObjectSerializer.Serialize(snackItem, PropertyFlags.Prop_Transmit | PropertyFlags.Prop_AuthorityTransmit, out var serializedSnack)) {
-            Logger.Warning("Failed to serialize pet snack {0} for booster pack grant.", Logger.Args(snackTemplateId));
-            return;
-        }
-
-        sessionActorRef.Tell(new PET_9_PROTOCOL.MSG_PETSNACKADD {
-            GlobalID = wizard.GameObjectID,
-            Data = serializedSnack
-        });
-
-        sessionActorRef.Tell(new WIZARD2_53_PROTOCOL.MSG_ITEMACQUISITION {
-            ItemGlobalID = snackItem.m_globalID,
-            ItemTemplateID = (uint) snackItem.m_templateID,
-            ItemLocation = 1
-        });
-
-        sessionActorRef.Tell(new PET_9_PROTOCOL.MSG_PETSNACKUPDATE {
-            GlobalID = wizard.GameObjectID,
-            ItemID = snackItem.m_globalID,
-            Quantity = snackItem.m_quantity
-        });
-    }
+    private static void GrantPetSnack(IActorRef sessionActorRef, Wizard wizard, uint snackTemplateId)
+        => LootGranter.GrantPetSnack(sessionActorRef, wizard, snackTemplateId, 1);
 
     private static void GrantInventoryItem(IActorRef sessionActorRef, Wizard wizard, uint itemTemplateId) {
         WizClientObjectItem itemCoreObject;

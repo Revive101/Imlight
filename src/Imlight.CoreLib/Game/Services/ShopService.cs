@@ -37,7 +37,7 @@
  * 
  * Created by: Jooty, Joji
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -56,6 +56,7 @@ using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 using Imlight.CoreLib.Game.Badges;
+using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Game.Housing;
 using Imlight.CoreLib.Game.Housing.Houses;
 using Imlight.CoreLib.Game.Pet;
@@ -145,6 +146,14 @@ internal class ShopService(SessionActor sessionActor) : MessageService(sessionAc
             }
 
             ProcessHousePurchase(playerWizard, template, itemTemplateID, message.CurrencyType == CROWNS_CURRENCY_TYPE);
+
+            return;
+        }
+
+        // Reagents and pet snacks are stacks in their own bags, which the client is told about with their own
+        // messages; added as backpack items they would not show until the next zone.
+        if (template is ReagentItemTemplate or PetSnackItemTemplate) {
+            ProcessStackPurchase(playerWizard, template, itemTemplateID, Math.Max(1, (int) message.quantity));
 
             return;
         }
@@ -524,6 +533,29 @@ internal class ShopService(SessionActor sessionActor) : MessageService(sessionAc
         // Inform the game client that the purchase was successful.
         var shopConfirmMsg = new WIZARD_12_PROTOCOL.MSG_SHOPBUYCONFIRM();
         SendToSocket(shopConfirmMsg);
+    }
+
+    private void ProcessStackPurchase(Wizard wizard, WizItemTemplate template, uint templateId, int quantity) {
+        // As many as the player asked for and can afford, each at the shop price.
+        var unitCost = PriceModifiersConfig.GetShopBuyCost(template, 0, 0);
+        var affordable = unitCost > 0 ? Math.Min(quantity, wizard.GameStats.m_currentGold / unitCost) : quantity;
+        if (affordable <= 0) {
+            SendShopDenyMessage();
+
+            return;
+        }
+
+        var granted = template is ReagentItemTemplate
+            ? LootGranter.GrantReagent(SessionActor.ActorRef, wizard, templateId, affordable)
+            : LootGranter.GrantPetSnack(SessionActor.ActorRef, wizard, templateId, affordable);
+        if (granted <= 0) {
+            SendShopDenyMessage();
+
+            return;
+        }
+
+        LootGranter.UpdateWizardGold(SessionActor.ActorRef, wizard, -(unitCost * granted));
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_SHOPBUYCONFIRM());
     }
 
     private void ProcessHousePurchase(Wizard wizard, WizItemTemplate template, uint templateId, bool paysWithCrowns) {

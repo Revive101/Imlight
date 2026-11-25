@@ -32,6 +32,7 @@ using Imlight.CoreLib.Game.Pet.Progression;
 using Imlight.CoreLib.Shared.Character;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.Shared.Resources;
+using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
 namespace Imlight.CoreLib.Game.Commands.Protocols;
@@ -119,6 +120,42 @@ internal class CommandModifyProtocol : CommandProtocol {
         else {
             InformSenderClient($"Decreased speed by {speedBonusInt}%.");
         }
+    }
+
+    [Command("restoreitem")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void RestoreItemCommand(string itemId) {
+        // An item of the character's that is stored but in neither the backpack nor the equipment (an unequip into a
+        // full backpack used to leave one so) goes back into the backpack. The client shows it after relogging.
+        if (!ulong.TryParse(itemId, out var id)) {
+            InformSenderClient("Usage: .mod restoreitem <item id>");
+
+            return;
+        }
+
+        var wizard = Context.Character;
+        if (wizard.InventoryBehavior.Items?.Any(item => item.m_globalID == id) == true
+                || wizard.EquipmentBehavior.HasItemEquipped(id)) {
+            InformSenderClient("That item is already in your backpack or equipped.");
+
+            return;
+        }
+
+        var item = WizardItemCollection.Load(wizard.CharId, id);
+        if (item is null) {
+            InformSenderClient("No stored item of yours has that id.");
+
+            return;
+        }
+
+        if (!wizard.InventoryBehavior.HasInventorySpace(1) || !wizard.InventoryBehavior.AddItem(item)) {
+            InformSenderClient("Your backpack is full. Make room and try again.");
+
+            return;
+        }
+
+        WizardCollection.UpdateCharacterItems(wizard);
+        InformSenderClient($"Restored {item.m_debugName} to your backpack. Relog to see it.");
     }
 
     [Command("additem")]
@@ -391,15 +428,11 @@ internal class CommandModifyProtocol : CommandProtocol {
             return;
         }
 
-        var addedReagentSuccess = Context.Character.AddReagent(templateIdLong, out var reagentObj);
-        if (!addedReagentSuccess) {
+        var added = Context.Character.AddReagents(templateIdLong, count, out var reagentObj);
+        if (added == 0) {
             InformSenderClient("Could not add reagent to reagent bag.");
 
             return;
-        }
-
-        for (var added = 1; added < count && Context.Character.AddReagent(templateIdLong, out var more); added++) {
-            reagentObj = more;
         }
 
         var coSerializer = new CoreObjectSerializer(
@@ -431,7 +464,7 @@ internal class CommandModifyProtocol : CommandProtocol {
         };
         Context.SessionActor.Tell(updateMessage, null);
 
-        InformSenderClient($"Added reagent {reagentObj.m_debugName} to reagent bag.");
+        InformSenderClient($"Added {added} of reagent {reagentObj.m_debugName} to reagent bag.");
     }
 
     [Command("name")]

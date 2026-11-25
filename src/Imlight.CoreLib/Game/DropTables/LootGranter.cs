@@ -140,12 +140,8 @@ public static class LootGranter {
     }
 
     internal static int GrantReagent(IActorRef playerActor, Wizard wizard, ulong templateId, int quantity) {
-        // The wizard adds one unit per call and refuses at the stack cap, so the count is what fit.
-        // A fresh one-unit object per call: the stored stack grows by the quantity of the object passed.
-        var granted = 0;
-        while (granted < quantity && wizard.AddReagent(CreateReagentUnit(wizard, templateId))) {
-            granted++;
-        }
+        // As many as the stack has room for: the count is what fit.
+        var granted = wizard.AddReagents(templateId, quantity, out _);
 
         if (granted == 0) {
             return 0;
@@ -247,6 +243,15 @@ public static class LootGranter {
 
             // A drop table entry may name an item, a spell or something else; resolve it first.
             switch (CoreObjectFactory.GetCoreTemplate(itemGuid)) {
+                case PetSnackItemTemplate:
+                    // Snacks are stacks in the snack bag, not backpack items.
+                    var grantedSnacks = GrantPetSnack(playerActor, wizard, itemGuid, item.Quantity);
+                    if (grantedSnacks > 0) {
+                        item.Quantity = grantedSnacks;
+                        grantedItems.Add(item);
+                    }
+
+                    break;
                 case ReagentItemTemplate:
                     var grantedQuantity = GrantReagent(playerActor, wizard, itemGuid, item.Quantity);
                     if (grantedQuantity > 0) {
@@ -273,15 +278,46 @@ public static class LootGranter {
         }
     }
 
-    private static ClientReagentItem CreateReagentUnit(Wizard wizard, ulong templateId) {
-        if (CoreObjectFactory.FinalizeCoreObject(templateId) is not ClientReagentItem unit) {
-            return null;
+    /// <summary>
+    /// Adds pet snacks to the wizard's snack bag and tells the client.
+    /// </summary>
+    /// <returns>How many were added; fewer than asked when the stack is full.</returns>
+    internal static int GrantPetSnack(IActorRef playerActor, Wizard wizard, ulong templateId, int quantity) {
+        // The wizard adds one per call and refuses at the stack cap, so the count is what fit.
+        var granted = 0;
+        ClientPetSnackItem snack = null;
+        while (granted < quantity && wizard.AddSnack(templateId, out snack)) {
+            granted++;
         }
 
-        unit.m_characterId = (GID) wizard.CharId;
-        unit.m_quantity = 1;
+        if (granted == 0) {
+            Logger.Warning("Could not add pet snack {0} to the snack bag of {1}.", Logger.Args(templateId, wizard.CharId));
 
-        return unit;
+            return 0;
+        }
+
+        if (!s_itemSerializer.Serialize(snack, PropertyFlags.Prop_Transmit | PropertyFlags.Prop_AuthorityTransmit, out var serializedSnack)) {
+            Logger.Error("Failed to serialize reward pet snack {0} for snack-add.", Logger.Args(snack.m_globalID.Full));
+
+            return granted;
+        }
+
+        playerActor.Tell(new PET_9_PROTOCOL.MSG_PETSNACKADD {
+            GlobalID = wizard.GameObjectID,
+            Data = serializedSnack
+        });
+        playerActor.Tell(new WIZARD2_53_PROTOCOL.MSG_ITEMACQUISITION {
+            ItemGlobalID = snack.m_globalID,
+            ItemTemplateID = (uint) snack.m_templateID,
+            ItemLocation = 1
+        });
+        playerActor.Tell(new PET_9_PROTOCOL.MSG_PETSNACKUPDATE {
+            GlobalID = wizard.GameObjectID,
+            ItemID = snack.m_globalID,
+            Quantity = snack.m_quantity
+        });
+
+        return granted;
     }
 
     internal static bool GrantItem(IActorRef playerActor, Wizard wizard, DropItemResult item, ulong templateId) {

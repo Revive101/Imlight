@@ -443,12 +443,9 @@ internal class GiftingService(SessionActor sessionActor) : MessageService(sessio
     }
 
     private bool TryGrantReagent(Wizard wizard, ulong reagentTemplateId, int count) {
-        ClientReagentItem reagentObj = null;
-        for (var i = 0; i < count; i++) {
-            if (!wizard.AddReagent(reagentTemplateId, out reagentObj)) {
-                Logger.Warning("Could not add reagent {0} to inventory.", Logger.Args(reagentTemplateId));
-                return false;
-            }
+        if (wizard.AddReagents(reagentTemplateId, count, out var reagentObj) < count) {
+            Logger.Warning("Could not add reagent {0} to inventory.", Logger.Args(reagentTemplateId));
+            return false;
         }
 
         if (reagentObj is null || !s_coreObjectSerializer.Serialize(reagentObj, 27, out var serializedReagentObj)) {

@@ -1,6 +1,6 @@
 /*
  * Imlight
- * Copyright (C) 2025 Revive101
+ * Copyright (C) 2026 Revive101
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -14,6 +14,7 @@
  *
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
  * ========================================================================
  * TIERED SPELL SERVICE
  * ========================================================================
@@ -31,7 +32,7 @@
  *
  * NOTE:
  * The reply's Visibility is a serialized TieredSpellGroupVisibility, three lists of one entry per group in
- * TieredSpells.xml's order (ClientTieredSpellManager::MSG_CanSeeTieredSpellGroups reads them so):
+ * the client's order of groups (TieredSpells), as the client reads them:
  *   m_visibilityList            1 for a group the wizard has a spell of. Any 1 shows the deck window's button.
  *   m_canUpgradeList            -1 for a group that can be upgraded now: the client raises "ready for an upgrade"
  *                               only for -1. Otherwise 0.
@@ -41,8 +42,8 @@
  *
  * An upgrade (the client sends the group and the chosen tier, any later tier of a path: tiers may be skipped) is made
  * from the highest tier the wizard knows on that path, or from the tier one spell. It costs every tier from just
- * after that one up to the chosen tier (Snow Serpent from its tier one spell: 50 to tier 2, 150 to tier 3, 300 to
- * tier 4, 500 to tier 5), as the client shows it. As on retail, the new tier replaces the spell it is made from, in
+ * after that one up to the chosen tier (a tier one spell to tier 5, say: the costs of tiers 2, 3, 4 and 5), as the
+ * client shows it. As on retail, the new tier replaces the spell it is made from, in
  * the spellbook and in every deck: the first upgrade replaces the tier one spell. A path started after that one is
  * upgraded from the tier one spell, which is gone by then: its tier is only added to the spellbook (where the client
  * then shows the spell's paths behind one card) and that path goes on by the same rule. The client's SpellID is not
@@ -50,30 +51,31 @@
  * The reply's FailedRequirementIndex is the first unmet requirement of the new tier, else -1.
  *
  * A refund of a retired tier takes away the retired tiers known along its path and returns what upgrading to each
- * cost from the tier one spell (TieredSpellsRetired.xml: Spectral Blast - T05 - C gives back 500), at the group's
- * return rate; a one-time reset takes away every tier above the tier one spell and returns them all. Deck
- * copies of a tier taken away become the spell the client names (the tier one spell for a reset). The client names refunded spells by template ID (TSIdsToRefundList for a list). No upgrade leads to a
- * retired tier, and no wizard here has upgrades from before multiple paths, so the done-prep and untrained lists are
+ * cost from the tier one spell (the client's retired tier data), at the group's return rate; a one-time reset takes
+ * away every tier above the tier one spell and returns them all. Deck copies of a tier taken away become the spell
+ * the client names (the tier one spell for a reset). The client names refunded spells by template ID
+ * (TSIdsToRefundList for a list). No upgrade leads to a retired tier, and no wizard here has upgrades from before multiple paths, so the done-prep and untrained lists are
  * empty and a one-time reset is only needed to keep or revert a spell the client asks about.
  *
  * TODO:
  * The legacy gold reset (its window has no request message: resets ended with multiple paths). The meaning of a non -1
  * m_canUpgradeList entry (a failed requirement's index?) and of m_doPrepTieredSpellForMPList are unconfirmed.
  *
+ * Created by: WonderlandWorkshop
  * Version: KALI 1.0
- * Last Updated: 11/23/2026
+ * Last Updated: 11/28/2026
  */
 
 using System.Collections.Generic;
 using System.Linq;
 using Akka.Actor;
-using Imcodec.Cryptography;
 using Imcodec.IO;
 using Imcodec.MessageLayer;
 using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Bank;
 using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Game.Requirements;
 using Imlight.CoreLib.Game.Requirements.Contexts;
@@ -89,20 +91,21 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
     private const int CAN_UPGRADE = -1;
     private const int CANNOT_UPGRADE = 0;
-    private const uint VISIBILITY_SERIALIZATION_FLAGS = 4;
     private const int NO_FAILED_REQUIREMENT = -1;
+    private const int MAX_PATH_LENGTH = 16;
+
+    // The property flags the client serializes and reads these objects with.
+    private const uint SERIALIZATION_FLAGS = 4;
+    private const uint CLIENT_REFUND_LIST_FLAGS = 7;
 
     protected static Props Props(SessionActor parentActor)
         => Akka.Actor.Props.Create(() => new TieredSpellService(parentActor));
 
     [MessageHandler(typeof(WIZARD2_53_PROTOCOL.MSG_CANSEETIEREDSPELLGROUPS))]
     private void ReceiveCanSeeTieredSpellGroups(WIZARD2_53_PROTOCOL.MSG_CANSEETIEREDSPELLGROUPS message) {
-        var wizard = GetActiveWizard();
-        if (wizard is null) {
-            return;
+        if (GetActiveWizard() is { } wizard) {
+            SendVisibility(wizard, message.CheckTieredSpellNotifications, message.ShardType);
         }
-
-        SendVisibility(wizard, message.CheckTieredSpellNotifications, message.ShardType);
     }
 
     /// <summary>
@@ -111,14 +114,13 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
     /// can now make (its "ready for an upgrade" prompt).
     /// </summary>
     private void SendVisibility(Wizard wizard, byte checkNotifications, ulong shardType) {
-        var visibility = BuildVisibility(wizard);
-        if (!new ObjectSerializer(Versionable: false).Serialize(visibility, VISIBILITY_SERIALIZATION_FLAGS, out var serialized)) {
+        if (!new ObjectSerializer(Versionable: false).Serialize(BuildVisibility(wizard), SERIALIZATION_FLAGS, out var serialized)) {
             Logger.Error("Failed to serialize the tiered spell group visibility.");
 
             return;
         }
 
-        Reply(new WIZARD2_53_PROTOCOL.MSG_CANSEETIEREDSPELLGROUPS {
+        SendToSocket(new WIZARD2_53_PROTOCOL.MSG_CANSEETIEREDSPELLGROUPS {
             Visibility = serialized,
             CheckTieredSpellNotifications = checkNotifications,
             ShardType = shardType,
@@ -135,14 +137,13 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
     [MessageHandler(typeof(WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLUPGRADE))]
     private void ReceiveTieredSpellUpgrade(WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLUPGRADE message) {
-        var wizard = GetActiveWizard();
-        if (wizard is null) {
+        if (GetActiveWizard() is not { } wizard) {
             return;
         }
 
         var failedRequirement = NO_FAILED_REQUIREMENT;
         var upgraded = TryUpgrade(wizard, message, ref failedRequirement);
-        Reply(new WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLUPGRADERESP {
+        SendToSocket(new WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLUPGRADERESP {
             Success = (byte) (upgraded ? 1 : 0),
             FailedRequirementIndex = failedRequirement,
         });
@@ -157,14 +158,13 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
         // The path from the chosen tier back to the tier one spell; the upgrade is made from the highest tier of it the
         // wizard knows, else from the tier one spell (known, or replaced by another path's first upgrade).
-        var path = groupIndex >= 0 && groupIndex < TieredSpells.Groups.Count ? PathTo(groupIndex, newId) : [];
-        var sourceIndex = path.FindIndex(1, id => wizard.SpellbookBehavior.HasSpell(id));
+        var path = PathTo(newId);
+        var sourceIndex = path.FindIndex(1, wizard.SpellbookBehavior.HasSpell);
         if (sourceIndex < 0) {
             sourceIndex = path.Count - 1;
         }
 
         var oldId = path.Count > 1 ? path[sourceIndex] : 0;
-
         if (groupIndex < 0 || groupIndex >= TieredSpells.Groups.Count || path.Count < 2
             || !TieredSpells.TryGetGroupOf(newId, out var newGroup) || newGroup != groupIndex
             || !KnowsUpgradeSource(wizard, oldId, groupIndex) || wizard.SpellbookBehavior.HasSpell(newId)
@@ -196,10 +196,7 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
         // The new tier takes the old spell's place; a tier 2 on another path (its tier one spell already replaced)
         // is only added.
         if (wizard.SpellbookBehavior.HasSpell(oldId)) {
-            ReplaceInDecks(wizard, oldId, newId);
-            if (wizard.UnlearnSpell(oldId)) {
-                SendToSocket(new WIZARD_12_PROTOCOL.MSG_REMOVESPELLFROMBOOK { SpellID = (int) oldId });
-            }
+            RetireSpell(wizard, oldId, newId);
         }
 
         return true;
@@ -211,18 +208,16 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
     /// </summary>
     private static bool KnowsUpgradeSource(Wizard wizard, uint oldId, int groupIndex)
         => wizard.SpellbookBehavior.HasSpell(oldId)
-        || oldId == TierOneOf(oldId) && TieredSpells.SpellIdsOf(groupIndex).Any(wizard.SpellbookBehavior.HasSpell);
+        || oldId == TieredSpells.TierOneOf(groupIndex) && TieredSpells.SpellIdsOf(groupIndex).Any(wizard.SpellbookBehavior.HasSpell);
 
     [MessageHandler(typeof(WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLREFUND))]
     private void ReceiveTieredSpellRefund(WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLREFUND message) {
-        var wizard = GetActiveWizard();
-        if (wizard is null) {
+        if (GetActiveWizard() is not { } wizard) {
             return;
         }
 
-        var revertTo = SpellTemplateId(message.SpellIDOld);
-        var refunded = TryRefund(wizard, SpellTemplateId(message.SpellID), revertTo, retiredOnly: true);
-        Reply(new WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLREFUNDRESP {
+        var refunded = TryRefund(wizard, SpellTemplateId(message.SpellID), SpellTemplateId(message.SpellIDOld), retiredOnly: true);
+        SendToSocket(new WIZARD2_53_PROTOCOL.MSG_TIEREDSPELLREFUNDRESP {
             Success = (byte) (refunded ? 1 : 0),
             FailedRequirementIndex = NO_FAILED_REQUIREMENT,
         });
@@ -233,14 +228,13 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
     [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLREFUNDFORMP))]
     private void ReceiveTieredSpellRefundForMultiplePaths(WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLREFUNDFORMP message) {
-        var wizard = GetActiveWizard();
-        if (wizard is null) {
+        if (GetActiveWizard() is not { } wizard) {
             return;
         }
 
         var refunded = false;
         var revertTo = SpellTemplateId(message.SpellID);
-        if (new ObjectSerializer(Versionable: false).Deserialize<TSIdsToRefundList>(message.SpellIDsToRefund, 7, out var list)
+        if (new ObjectSerializer(Versionable: false).Deserialize<TSIdsToRefundList>(message.SpellIDsToRefund, CLIENT_REFUND_LIST_FLAGS, out var list)
             && list?.m_spellIDList is { Count: > 0 } ids) {
             refunded = ids.Select(SpellTemplateId).Distinct().ToList()
                 .Aggregate(true, (ok, id) => TryRefund(wizard, id, revertTo, retiredOnly: true) && ok);
@@ -248,7 +242,7 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
             Logger.Warning("A tiered spell refund list from the client could not be read, so nothing was refunded.");
         }
 
-        Reply(new WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLREFUNDFORMPRESP { Success = (byte) (refunded ? 1 : 0) });
+        SendToSocket(new WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLREFUNDFORMPRESP { Success = (byte) (refunded ? 1 : 0) });
         if (refunded) {
             RefreshWindows(wizard);
         }
@@ -256,8 +250,7 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
     [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLDOPREPFORMP))]
     private void ReceiveTieredSpellDoPrepForMultiplePaths(WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLDOPREPFORMP message) {
-        var wizard = GetActiveWizard();
-        if (wizard is null) {
+        if (GetActiveWizard() is not { } wizard) {
             return;
         }
 
@@ -265,7 +258,7 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
         var current = SpellTemplateId(message.SpellID);
         var done = message.KeepProgression != 0
             || TryRefund(wizard, current, TierOneOf(current), retiredOnly: false);
-        Reply(new WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLDOPREPFORMPRESP { Success = (byte) (done ? 1 : 0) });
+        SendToSocket(new WIZARD3_56_PROTOCOL.MSG_TIEREDSPELLDOPREPFORMPRESP { Success = (byte) (done ? 1 : 0) });
         if (done) {
             RefreshWindows(wizard);
         }
@@ -282,7 +275,7 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
             data => new WIZARD3_56_PROTOCOL.MSG_UPDATETSMARKEDASUNTRAINED { Data = data });
 
     private void SendSpellIdList(PropertyClass list, System.Func<ByteString, IMessage> message) {
-        if (new ObjectSerializer(Versionable: false).Serialize(list, VISIBILITY_SERIALIZATION_FLAGS, out var data)) {
+        if (new ObjectSerializer(Versionable: false).Serialize(list, SERIALIZATION_FLAGS, out var data)) {
             SendToSocket(message(data));
         }
     }
@@ -302,8 +295,8 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
             return false;
         }
 
-        var tierOne = TierOneOf(spellId);
-        var taken = (retiredOnly ? PathTo(group, spellId) : TieredSpells.SpellIdsOf(group))
+        var tierOne = TieredSpells.TierOneOf(group);
+        var taken = (retiredOnly ? PathTo(spellId) : TieredSpells.SpellIdsOf(group))
             .Where(id => id != tierOne && id != revertTo && wizard.SpellbookBehavior.HasSpell(id))
             .Select(id => (Id: id, Tier: CoreObjectFactory.GetCoreTemplate(id) as TieredSpellTemplate))
             .Where(t => t.Tier is not null && (!retiredOnly || t.Tier.m_retired))
@@ -319,11 +312,9 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
         var spent = 0;
         foreach (var (id, tier) in taken) {
-            ReplaceInDecks(wizard, id, revertTo);
-            if (wizard.UnlearnSpell(id)) {
-                SendToSocket(new WIZARD_12_PROTOCOL.MSG_REMOVESPELLFROMBOOK { SpellID = (int) id });
-                // A retired tier refunds its whole path's cost, as the client's TieredSpellsRetired.xml gives it.
-                spent += TieredSpells.TryGetRetiredRefund(id, out var whole) && retiredOnly ? whole : TierCost(tier);
+            if (RetireSpell(wizard, id, revertTo)) {
+                // A retired tier refunds its whole path's cost, as the client's retired tier data gives it.
+                spent += retiredOnly && TieredSpells.TryGetRetiredRefund(id, out var whole) ? whole : TierCost(tier);
             }
         }
 
@@ -337,33 +328,34 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
     }
 
     /// <summary>
-    /// A tier and the tiers before it on its path, back to the tier one spell: each tier is the one whose next tiers
-    /// name the tier after it.
+    /// A spell gives way to another: its deck copies become the other spell, and it leaves the spellbook.
     /// </summary>
-    private static List<uint> PathTo(int group, uint spellId) {
-        var previous = new Dictionary<string, uint>();
-        foreach (var id in TieredSpells.SpellIdsOf(group)) {
-            if (CoreObjectFactory.GetCoreTemplate(id) is TieredSpellTemplate tier) {
-                foreach (var next in tier.m_nextTierSpells ?? []) {
-                    previous.TryAdd(next, id);
-                }
-            }
+    /// <returns>True when the spell was unlearned.</returns>
+    private bool RetireSpell(Wizard wizard, uint spellId, uint replacementId) {
+        ReplaceInDecks(wizard, spellId, replacementId);
+        if (!wizard.UnlearnSpell(spellId)) {
+            return false;
         }
 
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_REMOVESPELLFROMBOOK { SpellID = (int) spellId });
+
+        return true;
+    }
+
+    /// <summary>
+    /// A tier and the tiers before it on its path, back to the tier one spell.
+    /// </summary>
+    private static List<uint> PathTo(uint spellId) {
         var path = new List<uint>();
-        for (var id = spellId; id != 0 && path.Count < 16; ) {
+        for (var id = spellId; id != 0 && path.Count < MAX_PATH_LENGTH; id = TieredSpells.PreviousTierOf(id)) {
             path.Add(id);
-            string name = (CoreObjectFactory.GetCoreTemplate(id) as SpellTemplate)?.m_name;
-            id = name is null ? 0 : previous.GetValueOrDefault(name);
         }
 
         return path;
     }
 
     private static uint TierOneOf(uint spellId)
-        => TieredSpells.TryGetGroupOf(spellId, out var group)
-            ? SpellFactory.GetTemplateIdByHash(StringHash.Compute(TieredSpells.Groups[group].m_tierOneSpell))
-            : 0;
+        => TieredSpells.TryGetGroupOf(spellId, out var group) ? TieredSpells.TierOneOf(group) : 0;
 
     private static int TierCost(TieredSpellTemplate tier)
         => tier.m_newShardCost > 0 ? tier.m_newShardCost : tier.m_shardCost;
@@ -376,14 +368,14 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
 
     private int FirstUnmetRequirement(Wizard wizard, RequirementList requirements) {
         var list = requirements?.m_requirements ?? [];
-        for (var i = 0; i < list.Count; i++) {
-            if (!RequirementDispatcher.EvaluateIndividualRequirement(list[i],
-                    new GenericRequirementContext(requirements, SessionActor.ActorRef, GetActiveGameObject(), wizard, SessionActor.GetZoneActor()))) {
-                return i;
-            }
+        if (list.Count == 0) {
+            return NO_FAILED_REQUIREMENT;
         }
 
-        return NO_FAILED_REQUIREMENT;
+        var context = new GenericRequirementContext(requirements, SessionActor.ActorRef, GetActiveGameObject(), wizard, SessionActor.GetZoneActor());
+        var unmet = list.FindIndex(requirement => !RequirementDispatcher.EvaluateIndividualRequirement(requirement, context));
+
+        return unmet < 0 ? NO_FAILED_REQUIREMENT : unmet;
     }
 
     private bool PayShards(Wizard wizard, ulong shardTemplateId, int cost) {
@@ -392,20 +384,15 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
             return false;
         }
 
-        var globalId = reagent.m_globalID;
-        ClientReagentItem left = reagent;
-        for (var i = 0; i < cost; i++) {
-            if (!wizard.RemoveReagent(globalId, out left)) {
-                return false;
-            }
+        var stackId = reagent.m_globalID;
+        if (!wizard.RemoveReagent(stackId, out var left, cost)) {
+            return false;
         }
 
         if (left.m_quantity > 0) {
-            SendToSocket(new WIZARD_12_PROTOCOL.MSG_REAGENTUPDATE {
-                GlobalID = wizard.GameObjectID, ItemID = globalId, Quantity = left.m_quantity,
-            });
+            BankSync.SendBackpackStackChanged(SessionActor.ActorRef, wizard, left);
         } else {
-            SendToSocket(new WIZARD_12_PROTOCOL.MSG_REAGENTREMOVE { GlobalID = wizard.GameObjectID, ItemID = globalId });
+            BankSync.SendBackpackStackRemoved(SessionActor.ActorRef, wizard, stackId, BankItemKind.Reagent);
         }
 
         return true;
@@ -434,25 +421,33 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
         }
     }
 
-    /// <summary>
-    /// Sends a reply through the session, after the messages already queued there: a taught spell and granted
-    /// spellements go that way, and the client refreshes its Spellwrighting windows on the replies (the tier window on
-    /// an upgrade or refund reply, the groups window on the visibility reply), so it must see them first.
-    /// </summary>
-    private void Reply(IMessage reply)
-        => SessionActor.ActorRef.Tell(reply);
-
     private static TieredSpellGroupVisibility BuildVisibility(Wizard wizard) {
         var groups = TieredSpells.Groups;
+
+        // The known spells of each group, from one pass over the spellbook, and the wizard's spellements by type.
+        var knownByGroup = new Dictionary<int, List<uint>>();
+        foreach (var spellId in wizard.SpellbookBehavior.LearnedSpellTemplateIds) {
+            if (TieredSpells.TryGetGroupOf(spellId, out var group)) {
+                (knownByGroup.TryGetValue(group, out var known) ? known : knownByGroup[group] = []).Add(spellId);
+            }
+        }
+
+        var learned = wizard.SpellbookBehavior.LearnedSpellTemplateIds.ToHashSet();
+        var shardsByType = (wizard.AlchemyBehavior.Reagents ?? [])
+            .GroupBy(reagent => (ulong) reagent.m_templateID)
+            .ToDictionary(stack => stack.Key, stack => stack.First().m_quantity);
+
         var visible = new List<byte>(groups.Count);
         var canUpgrade = new List<int>(groups.Count);
         for (var i = 0; i < groups.Count; i++) {
-            var known = TieredSpells.SpellIdsOf(i).Where(wizard.SpellbookBehavior.HasSpell).ToList();
-            visible.Add((byte) (known.Count > 0 ? 1 : 0));
+            var known = knownByGroup.GetValueOrDefault(i);
+            visible.Add((byte) (known is null ? 0 : 1));
 
             // The tier one spell is a source too, once replaced: another path's tier 2 is upgraded from it.
-            var sources = known.Count > 0 ? known.Append(TierOneOf(known[0])).Distinct().ToList() : known;
-            canUpgrade.Add(known.Count > 0 && CanUpgrade(wizard, groups[i], sources) ? CAN_UPGRADE : CANNOT_UPGRADE);
+            var shards = shardsByType.GetValueOrDefault((ulong) groups[i].m_shardType);
+            var upgradable = known is not null && shards > 0
+                && known.Append(TieredSpells.TierOneOf(i)).Distinct().Any(source => CanAffordNextTier(source, learned, shards));
+            canUpgrade.Add(upgradable ? CAN_UPGRADE : CANNOT_UPGRADE);
         }
 
         return new TieredSpellGroupVisibility {
@@ -463,34 +458,10 @@ internal class TieredSpellService(SessionActor sessionActor) : MessageService(se
     }
 
     /// <summary>
-    /// True when a known spell of the group has a next tier the wizard lacks that its spellements pay for.
+    /// True when a spell has a next tier the wizard lacks that this many spellements pay for.
     /// </summary>
-    private static bool CanUpgrade(Wizard wizard, TieredSpellGroup group, List<uint> knownSpellIds) {
-        var shards = wizard.AlchemyBehavior.GetReagent((ulong) group.m_shardType)?.m_quantity ?? 0;
-        if (shards <= 0) {
-            return false;
-        }
-
-        foreach (var spellId in knownSpellIds) {
-            if (CoreObjectFactory.GetCoreTemplate(spellId) is not TieredSpellTemplate spell) {
-                continue;
-            }
-
-            foreach (var nextName in spell.m_nextTierSpells ?? []) {
-                var nextId = SpellFactory.GetTemplateIdByHash(StringHash.Compute(nextName));
-                if (nextId == 0 || wizard.SpellbookBehavior.HasSpell(nextId)
-                    || CoreObjectFactory.GetCoreTemplate(nextId) is not TieredSpellTemplate next) {
-                    continue;
-                }
-
-                var cost = next.m_newShardCost > 0 ? next.m_newShardCost : next.m_shardCost;
-                if (shards >= cost) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+    private static bool CanAffordNextTier(uint spellId, HashSet<uint> learned, int shards)
+        => TieredSpells.NextTiersOf(spellId).Any(nextId => !learned.Contains(nextId)
+            && CoreObjectFactory.GetCoreTemplate(nextId) is TieredSpellTemplate next && shards >= TierCost(next));
 
 }

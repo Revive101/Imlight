@@ -68,6 +68,9 @@ internal sealed class InteractHousingShopComponent(ZoneEntity entity) : ZoneEnti
     public string DisplayKey      => "GUI_ShopOptionHousing";
 
     private const int FURNITURE_SHOP_WINDOW_KIND = 1;
+    // Kind 3 is the recipe window for a vendor with recipes; the ones without sell housing goods, which live shows in
+    // the furniture window.
+    private const int RECIPE_SHOP_WINDOW_KIND = 3;
     private const float SHOP_SELL_MODIFIER = 0.05f;
 
     private List<GID> _inventory = [];
@@ -82,7 +85,8 @@ internal sealed class InteractHousingShopComponent(ZoneEntity entity) : ZoneEnti
     public static bool IsHousingShop(CoreTemplate template)
         => template is GameObjectTemplate goTemplate
         && goTemplate.m_behaviors.OfType<WizShoppingBehaviorTemplate>()
-            .Any(shopping => shopping.m_furnitureShop == FURNITURE_SHOP_WINDOW_KIND);
+            .Any(shopping => shopping.m_furnitureShop == FURNITURE_SHOP_WINDOW_KIND
+                          || (shopping.m_furnitureShop == RECIPE_SHOP_WINDOW_KIND && shopping.m_recipeList is not { Count: > 0 }));
 
     public static bool ShouldAttachToEntity(CoreTemplate template)
         => template is GameObjectTemplate goTemplate

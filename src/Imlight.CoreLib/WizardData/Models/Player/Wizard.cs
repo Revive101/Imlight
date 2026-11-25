@@ -714,6 +714,15 @@ public class Wizard {
         var template = ItemHelper.GetItemTemplate(item);
         var slot = ItemHelper.GetItemSlot(template);
 
+        // The backpack must have room before the item leaves its slot: an item taken off with nowhere to go was in
+        // neither list, and the next save lost it.
+        if (!InventoryBehavior.HasInventorySpace(1)) {
+            Logger.Information("{Wizard} could not unequip item {ItemId}: their backpack is full.",
+                Logger.Args(PlayerNameBehavior.GetWizardName(), itemId));
+
+            return false;
+        }
+
         // Remove the item from the equipment.
         var unequipResult = EquipmentBehavior.UnequipItem(itemId);
         if (!unequipResult) {
@@ -726,7 +735,9 @@ public class Wizard {
         // Add the item to the inventory.
         var invAddResult = InventoryBehavior.AddItem(item);
         if (!invAddResult) {
-            Logger.Warning("Item {ItemId} was unequipped from {Wizard}, but their inventory already holds it.",
+            // Back into its slot, so it is never in neither list.
+            EquipmentBehavior.EquipItem(item, slot.SlotType);
+            Logger.Warning("Item {ItemId} could not go into the backpack of {Wizard}, so it stays equipped.",
                 Logger.Args(itemId, PlayerNameBehavior.GetWizardName()));
 
             return false;
@@ -1002,17 +1013,43 @@ public class Wizard {
         return true;
     }
 
-    public bool AddReagent(ulong reagentTemplateId, out ClientReagentItem reagentObj) {
-        if (AlchemyBehavior.HasReageant(reagentTemplateId)) {
-            reagentObj = AlchemyBehavior.GetReagent(reagentTemplateId);
-        }
-        else {
-            reagentObj = (ClientReagentItem) CoreObjectFactory.FinalizeCoreObject(reagentTemplateId);
-            reagentObj.m_characterId = (GID) CharId;
-            reagentObj.m_quantity = 1;
+    public bool AddReagent(ulong reagentTemplateId, out ClientReagentItem reagentObj)
+        => AddReagents(reagentTemplateId, 1, out reagentObj) > 0;
+
+    /// <summary>
+    /// Adds units of a reagent to the reagent bag at once, as many as its stack has room for, with one save of the
+    /// stack. Gives the stack, and how many units were added.
+    /// </summary>
+    public int AddReagents(ulong reagentTemplateId, int count, out ClientReagentItem reagentObj) {
+        reagentObj = AlchemyBehavior.GetReagent(reagentTemplateId);
+        var adding = Math.Min(count, AlchemyBehavior.ReagentRoom(reagentTemplateId));
+        if (adding <= 0) {
+            return 0;
         }
 
-        return AddReagent(reagentObj);
+        if (reagentObj is null) {
+            reagentObj = CoreObjectFactory.FinalizeCoreObject(reagentTemplateId) as ClientReagentItem;
+            if (reagentObj is null) {
+                Logger.Warning("Reagent {TemplateId} for {Wizard} could not be created, so it was not added to their reagent bag.",
+                    Logger.Args(reagentTemplateId, PlayerNameBehavior.GetWizardName()));
+
+                return 0;
+            }
+
+            reagentObj.m_characterId = (GID) CharId;
+            reagentObj.m_quantity = adding;
+            if (!AlchemyBehavior.AddReagent(reagentObj)) {
+                return 0;
+            }
+        } else {
+            reagentObj.m_quantity += adding;
+        }
+
+        // Persistent save.
+        WizardReagentCollection.SaveReagentStack(reagentObj);
+        WizardCollection.UpdateCharacterItems(this);
+
+        return adding;
     }
 
     public bool AddReagent(ClientReagentItem reagent) {
@@ -1041,8 +1078,8 @@ public class Wizard {
         return true;
     }
 
-    public bool RemoveReagent(ulong globalId, out ClientReagentItem reagent) {
-        if (!AlchemyBehavior.RemoveReagent(globalId, out reagent)) {
+    public bool RemoveReagent(ulong globalId, out ClientReagentItem reagent, int count = 1) {
+        if (!AlchemyBehavior.RemoveReagent(globalId, out reagent, count)) {
             Logger.Warning("Could not remove reagent {ItemId} from the reagent bag of {Wizard}.",
                 Logger.Args(globalId, PlayerNameBehavior.GetWizardName()));
 
