@@ -241,8 +241,8 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
                 AddParticipant(creature, suspect);
             }
             else {
-                // Delete the creature.
-                var deleteMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH();
+                // No slot for the creature: remove it, alive, so its spawn point can put it out again.
+                var deleteMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH { Survived = true };
                 suspect.Tell(deleteMsg);
             }
         }
@@ -535,6 +535,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
 
         var moveType = (CombatMoveType) message.MoveType;
+        Logger.Debug("Duel {0} | Slot {1} | Combat move {2} ({3}), card {4}, target {5}",
+            Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, message.MoveType, moveType, message.SpellSelection,
+                message.SpellTarget));
 
         switch (moveType) {
             case CombatMoveType.Discard:
@@ -543,6 +546,12 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             case CombatMoveType.Pass:
                 HandlePassMove(caster);
                 break;
+            case CombatMoveType.Attack when IsEnchantmentCard(caster.GetSpellFromLastHand(message.SpellSelection)):
+                // An enchantment card "cast on a spell": its target is the hand index of the card it enchants, and
+                // the round's move is still to come.
+                HandleEnchantMove(caster, message.SpellSelection, message.RawSpellTarget);
+
+                return;
             case CombatMoveType.Attack:
                 HandleAttackMove(caster, message.SpellSelection, message.SpellTarget);
                 break;
@@ -1565,6 +1574,40 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         SendCurrentCombatHand(caster);
     }
 
+    /// <summary>
+    /// True for an enchantment card: every effect of it targets a spell (kSpell), such as Monstrology's Extract cards.
+    /// </summary>
+    private static bool IsEnchantmentCard(Spell spell)
+        => spell is not null
+        && CoreObjectFactory.GetCoreTemplate(spell.m_templateID) is SpellTemplate { m_effects.Count: > 0 } template
+        && template.m_effects.All(effect => effect.m_effectTarget == kEffectTarget.kSpell);
+
+    /// <summary>
+    /// Enchants a card in the hand with an enchantment card: the enchantment card is spent, the card it enchants
+    /// carries it (Spell.m_enchantment), and the hand is sent again. It is not the round's move.
+    /// </summary>
+    private void HandleEnchantMove(CombatDuelSubCircle caster, int enchantmentSelection, uint targetSelection) {
+        var enchantment = caster.GetSpellFromLastHand((byte) enchantmentSelection);
+        var target = targetSelection <= byte.MaxValue ? caster.GetSpellFromLastHand((byte) targetSelection) : null;
+        if (enchantment is null || target is null || ReferenceEquals(target, enchantment) || target.m_enchantment != 0
+                || IsEnchantmentCard(target)) {
+            Logger.Warning("Duel {0} | Slot {1} | Enchantment from hand slot {2} onto slot {3} was refused.",
+                Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, enchantmentSelection, targetSelection));
+            SendCurrentCombatHand(caster);
+
+            return;
+        }
+
+        Imlight.CoreLib.Game.Combat.CombatResolver.SpendCard(caster, enchantment);
+        target.m_enchantment = enchantment.m_templateID;
+        target.m_enchantmentSpellIsItemCard = enchantment.m_itemCard;
+        target.m_enchantedThisCombat = true;
+
+        Logger.Debug("Duel {0} | Slot {1} | Enchanted {2} with {3}",
+            Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, target.m_templateID, enchantment.m_templateID));
+        SendCurrentCombatHand(caster);
+    }
+
     private void HandlePassMove(CombatDuelSubCircle caster) {
         // If the participant passes, we don't need to know what spell they were casting.
         CombatResolver.AddCombatMove(CombatMoveType.Pass, caster, null, null);
@@ -1999,9 +2042,12 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     private void CreatureWin() {
         Logger.Debug("Duel {0} | Duel ended. Creatures win.", Logger.Args(Duel.m_duelID.Full));
 
-        // Send combat death to all creatures anyways. This will get rid of their game object.
-        var deathMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH();
-        EnactActionOnSubCircles(circle => circle.ParticipantActor.Tell(deathMsg));
+        // Send combat death to all creatures anyways. This will get rid of their game object. The ones still
+        // standing won: they are not defeated, so their spawn points put them out again (an instance does
+        // not otherwise repopulate a spawn point that lost a creature).
+        EnactActionOnSubCircles(circle => circle.ParticipantActor.Tell(new COMBAT_106_PROTOCOL.MSG_COMBATDEATH {
+            Survived = !circle.IsHumanPlayer && circle.IsAlive,
+        }));
 
         // Inform each player that they've been defeated.
         var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT();

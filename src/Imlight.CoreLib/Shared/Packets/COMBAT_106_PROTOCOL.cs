@@ -84,6 +84,10 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MessageOrder => 5;
         public byte ServiceID => 106;
 
+        // The creature leaves the duel alive (the players fled or lost, or the sigil had no slot for it):
+        // it is removed without dying, and its spawn point puts it out again.
+        public bool Survived;
+
     }
 
     public sealed class MSG_NEWROUND : IServerMessage {
@@ -117,6 +121,8 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MoveType;
         public byte SpellSelection;
         public uint SpellTarget;
+        // The client's target as sent: for an enchantment card, the hand index of the card it enchants.
+        public uint RawSpellTarget;
         public int TimeLeft;
 
     }

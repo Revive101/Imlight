@@ -42,7 +42,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -73,6 +73,8 @@ public sealed class ZonePath : ZoneEntity {
     private const uint INITIAL_SPAWN_DELAY_IN_SECONDS = 5;
     private const uint MAX_SPAWNS_ALLOWED = 25;
     private const uint OBJECT_CREATION_TIMEOUT_IN_MS = 5000;
+    // A creature that won its duel (the players fled or lost) comes back after this long, at full health.
+    private static readonly TimeSpan SURVIVOR_RESPAWN_DELAY = TimeSpan.FromSeconds(5);
 
     private readonly PathObjectTemplate _template;
     private readonly List<NodeObject> _nodes;
@@ -86,6 +88,8 @@ public sealed class ZonePath : ZoneEntity {
     private readonly Dictionary<ulong, SpawnObject> _spawnObjectInfo = [];
     private readonly Dictionary<IActorRef, (SpawnObject Spawner, GID ObjectId, string Name)> _loadingCreatures = [];
     private readonly HashSet<SpawnObject> _defeatedInInstance = new(ReferenceEqualityComparer.Instance);
+    // Creatures leaving a duel alive (MSG_CREATURESURVIVED): their removal is not a defeat.
+    private readonly HashSet<ulong> _survivors = [];
     // Spawners a ResSpawn switched off (m_activate false).
     private readonly HashSet<SpawnObject> _deactivated = new(ReferenceEqualityComparer.Instance);
     // Players that caused a spawn (quest or trigger result); the creature checks aggro against them once loaded.
@@ -217,9 +221,15 @@ public sealed class ZonePath : ZoneEntity {
             var count = CreatureCount(spawnObject);
             SetCreatureCount(spawnObject, count - 1);
 
+            if (_survivors.Remove((ulong) message.GameObjectID)) {
+                // The players fled or lost: the spawn point puts the creature out again shortly.
+                Timers.StartSingleTimer($"survivor-respawn-{(ulong) message.GameObjectID}",
+                    new ZONE_102_PROTOCOL.MSG_PATHSPAWNINTERVAL { SpawnObject = spawnObject },
+                    SURVIVOR_RESPAWN_DELAY);
+            }
             // Live does not respawn a defeated mob inside an instance: once a spawn point has lost a
             // creature here, CanSpawn refuses it for the rest of this instance's lifetime.
-            if (Zone.IsInstance) {
+            else if (Zone.IsInstance) {
                 _defeatedInInstance.Add(spawnObject);
             }
 
@@ -229,6 +239,13 @@ public sealed class ZonePath : ZoneEntity {
             if (_loadingCreatures.Remove(Sender)) {
                 Timers.Cancel(Sender);
             }
+        }
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_CREATURESURVIVED))]
+    private void ReceiveCreatureSurvived(ZONE_102_PROTOCOL.MSG_CREATURESURVIVED message) {
+        if (_spawnObjectInfo.ContainsKey(message.GameObjectID)) {
+            _survivors.Add((ulong) message.GameObjectID);
         }
     }
 
@@ -472,8 +489,8 @@ public sealed class ZonePath : ZoneEntity {
             case StartNodeType.SNT_LAST:
                 return _nodes.Last();
             case StartNodeType.SNT_SPECIFIC:
-                // The spawner names its own start node (Pegasus Place's three flying Pegasus share one path, each
-                // starting at another node): by the node's ID, else by its place in the path's list.
+                // The spawner names its own start node (creatures that share one path can each start at another
+                // node): by the node's ID, else by its place in the path's list.
                 var startNode = spawnInfo.m_startNode;
                 return _nodes.FirstOrDefault(n => (uint) n.m_id.Full == startNode)
                     ?? (startNode < _nodes.Count ? _nodes[(int) startNode] : _nodes.FirstOrDefault());

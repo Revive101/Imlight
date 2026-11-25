@@ -936,6 +936,19 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
+    /// Sent by a creature to its zone path before it is removed alive from a duel (the players fled or
+    /// lost): its removal does not count as a defeat, and the spawn point puts it out again.
+    /// </summary>
+    public sealed class MSG_CREATURESURVIVED : IServerMessage {
+
+        public byte MessageOrder { get; } = 106;
+        public byte ServiceID { get; } = 102;
+
+        public GID GameObjectID;
+
+    }
+
+    /// <summary>
     /// Sent by a zone path to one of the creatures it spawned: remove yourself from the zone.
     /// </summary>
     public sealed class MSG_ENTITYDESPAWN : IServerMessage {
