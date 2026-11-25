@@ -46,6 +46,8 @@ using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.Game.Spells;
 using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty.TypeCache;
+using Imlight.CoreLib.WizardData.Models.Player;
+using Imlight.CoreLib.WizardData.Models.World;
 
 namespace Imlight.CoreLib.Game.Services;
 
@@ -92,9 +94,17 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         var spellEntry = trainerComponent.SpellInventory[message.TrainingIndex];
         var spellTemplate = (SpellTemplate) CoreObjectFactory.GetCoreTemplate(spellEntry.TemplateID);
 
-        if (BadgeGate.Blocks(spellTemplate?.m_purchaseRequirements, spellEntry.TemplateID, SessionActor.ActorRef, GetActiveGameObject(), wizard, SessionActor.GetZoneActor())) {
+        if (BadgeGate.Blocks(spellTemplate?.m_purchaseRequirements, spellEntry.TemplateID, SessionActor.ActorRef, GetActiveGameObject(), wizard, SessionActor.GetZoneActor(),
+                enforceUnearnable: spellTemplate is CantripsSpellTemplate)) {
             Logger.Warning("{Wizard} tried to train spell {SpellId} without the badge it requires.",
                 Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), spellEntry.TemplateID));
+            SendTrainingRefused(spellEntry.TemplateID);
+
+            return;
+        }
+
+        if (spellTemplate is CantripsSpellTemplate cantrip) {
+            TrainCantrip(wizard, spellEntry, cantrip);
 
             return;
         }
@@ -138,5 +148,42 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         };
         SendToSocket(trainCompleteMsg);
     }
+
+    /// <summary>
+    /// A cantrip costs gold, its template's m_baseCost, not training points, and needs the cantrip rank its entry's
+    /// Level gives (the training window's "Lvl" column).
+    /// </summary>
+    private void TrainCantrip(Wizard wizard, NPCSpellEntry spellEntry, CantripsSpellTemplate cantrip) {
+        if (wizard.GameStats.m_cantripLevel < spellEntry.Level || wizard.GameStats.m_currentGold < cantrip.m_baseCost
+            || SpellTeacher.TryTeach(SessionActor.ActorRef, wizard, (uint) spellEntry.TemplateID) != SpellTeachResult.Learned) {
+            SendTrainingRefused(spellEntry.TemplateID);
+
+            return;
+        }
+
+        wizard.RemoveGold(cantrip.m_baseCost);
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_UPDATEGOLD {
+            Gold = wizard.GameStats.m_currentGold,
+            MaxGold = wizard.GameStats.m_baseGoldPouch,
+        });
+
+        // The client's completion, as for other spells: its "New Spell" window.
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_SPELLTRAINCOMPLETE {
+            SpellID = spellEntry.TemplateID,
+            DisplayText = "WizTraining_00000040",
+            Success = 1,
+        });
+    }
+
+    /// <summary>
+    /// The answer to a training the server refuses: without one, the training window waits with its title and close
+    /// button gone. Its banner goes back to "Please select the spell you want to learn."
+    /// </summary>
+    private void SendTrainingRefused(ulong templateId)
+        => SendToSocket(new WIZARD_12_PROTOCOL.MSG_SPELLTRAINCOMPLETE {
+            SpellID = templateId,
+            DisplayText = "GUI_TrainSelect",
+            Success = 0,
+        });
 
 }

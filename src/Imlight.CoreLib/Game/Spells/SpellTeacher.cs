@@ -16,10 +16,15 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+using System.Collections.Generic;
+using System.Linq;
 using Akka.Actor;
+using Imcodec.ObjectProperty;
+using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.MessageLayer.Generated;
 using Imlight.Common;
 using Imlight.CoreLib.Shared.Packets;
+using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.Player;
 
 namespace Imlight.CoreLib.Game.Spells;
@@ -70,6 +75,43 @@ internal static class SpellTeacher {
         });
 
         return SpellTeachResult.Learned;
+    }
+
+    /// <summary>
+    /// Shows the client's loot window listing spells just learned ("You learned: ..." in the chat), for spells taught
+    /// outside a quest's rewards: those a quest teaches as it is accepted.
+    /// </summary>
+    internal static void AnnounceLearned(IActorRef playerActor, Wizard wizard, IEnumerable<uint> spellTemplateIds) {
+        var lootList = new LootInfoList {
+            m_loot = [.. spellTemplateIds.Select(id => (LootInfo) LootInfo(id))],
+            m_goldInfo = null,
+            m_lootRarityList = new LootRarityList { m_loot = [] },
+        };
+        if (!new ObjectSerializer(Versionable: false).Serialize(lootList, 4, out var serialized)) {
+            Logger.Error("Failed to serialize the learned-spells loot list.");
+
+            return;
+        }
+
+        playerActor.Tell(new WIZARD_12_PROTOCOL.MSG_LOOT {
+            GlobalID = wizard.GameObjectID,
+            LootList = serialized,
+        });
+    }
+
+    /// <summary>
+    /// A loot entry for a learned spell, named: the client's "You learned: $REWARD_NAME$" (Chat_RewardNewSpellMessage)
+    /// and the loot window take the name from it, and show nothing without one.
+    /// </summary>
+    internal static AddSpellLootInfo LootInfo(uint spellTemplateId) {
+        var template = CoreObjectFactory.GetCoreTemplate(spellTemplateId) as SpellTemplate;
+
+        return new AddSpellLootInfo {
+            m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
+            m_spellID = spellTemplateId,
+            m_spellName = template?.m_displayName.ToString() ?? string.Empty,
+            m_internalName = template?.m_name.ToString() ?? string.Empty,
+        };
     }
 
 }

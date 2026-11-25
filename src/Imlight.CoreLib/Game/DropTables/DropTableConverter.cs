@@ -22,6 +22,7 @@ using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
 using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.World;
+using Imlight.CoreLib.Game.Spells;
 
 namespace Imlight.CoreLib.Game.DropTables;
 
@@ -82,10 +83,7 @@ public static class DropTableConverter {
                                 m_spellID = (uint) itemGid,
                                 m_numItems = itemResult.Quantity,
                             }
-                            : new AddSpellLootInfo {
-                                m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
-                                m_spellID = (uint) itemGid,
-                            });
+                            : SpellTeacher.LootInfo((uint) itemGid));
 
                         continue;
                     }
@@ -101,10 +99,7 @@ public static class DropTableConverter {
 
         // Convert spells that were taught.
         foreach (var spellId in dropResult.SpellIds) {
-            lootItems.Add(new AddSpellLootInfo {
-                m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
-                m_spellID = spellId,
-            });
+            lootItems.Add(SpellTeacher.LootInfo(spellId));
         }
 
         // Convert treasure cards that were added to the treasure book.

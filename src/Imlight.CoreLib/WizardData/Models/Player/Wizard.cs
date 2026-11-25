@@ -448,6 +448,13 @@ public class Wizard {
         WizardCollection.UpdateCharacterGameStats(this);
     }
 
+    public void UpdateCantripXP(int cantripXP) {
+        GameStats.m_cantripXP = cantripXP;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
     public void UpdateCantripLevel(byte newCantripLevel) {
         GameStats.m_cantripLevel = newCantripLevel;
 

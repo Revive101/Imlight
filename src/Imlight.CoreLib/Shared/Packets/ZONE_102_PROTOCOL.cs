@@ -928,7 +928,7 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
     /// </summary>
     public sealed class MSG_ZONEPATHDESPAWN : IServerMessage {
 
-        public byte MessageOrder { get; } = 104;
+        public byte MessageOrder { get; } = 114;
         public byte ServiceID { get; } = 102;
 
         public uint SpawnObjectID;
@@ -1641,17 +1641,6 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
-    /// Called by a <see cref="PathMovementComponent"/> to itself while a creature travels between nodes, to send
-    /// its interpolated position.
-    /// </summary>
-    public sealed class MSG_CREATURETRAVELUPDATEINTERVAL : IServerMessage {
-
-        public byte MessageOrder { get; } = 103;
-        public byte ServiceID { get; } = 102;
-
-    }
-
-    /// <summary>
     /// Sent by a session (through the game server and game world) to the instance container of
     /// <see cref="OwnerCharId"/> when a dungeon resets: each of the zones that stands empty is dropped, so the
     /// next visit builds it fresh. A zone someone is still in stays.
@@ -1697,8 +1686,8 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
-    /// Server-internal: a fight a zone trigger starts asks for the creature it names first (Chester Droors, before
-    /// his minions), wherever it stands, to start the fight with. Broadcast to the paths and forwarded, so the creature
+    /// Server-internal: a fight a zone trigger starts asks for the creature it names first (a boss, before its
+    /// minions), wherever it stands, to start the fight with. Broadcast to the paths and forwarded, so the creature
     /// answers the asker with <see cref="MSG_QUERYNEARESTDUELTARGETRSP"/>; a defeated one stays silent.
     /// </summary>
     public sealed class MSG_QUERYTAGGEDDUELTARGET : IServerMessage {
@@ -1720,6 +1709,33 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
         public byte ServiceID { get; } = 102;
 
         public IActorRef PlayerActor;
+
+    }
+
+    /// <summary>
+    /// Server-internal: a player's ritual cantrip (Magic Touch and the like) landed on a zone object; sent by the
+    /// caster's CantripService to the object, whose <c>RitualObjectComponent</c> counts it and activates the ritual.
+    /// </summary>
+    public sealed class MSG_RITUALCAST : IServerMessage {
+
+        public byte MessageOrder { get; } = 113;
+        public byte ServiceID { get; } = 102;
+
+        public IActorRef PlayerActor;
+        public CoreObject PlayerGameObject;
+        public Wizard PlayerWizard;
+        public string CantripName;
+
+    }
+
+    /// <summary>
+    /// Called by a <see cref="PathMovementComponent"/> to itself while a creature travels between nodes, to send
+    /// its interpolated position.
+    /// </summary>
+    public sealed class MSG_CREATURETRAVELUPDATEINTERVAL : IServerMessage {
+
+        public byte MessageOrder { get; } = 103;
+        public byte ServiceID { get; } = 102;
 
     }
 

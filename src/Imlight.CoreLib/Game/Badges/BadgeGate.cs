@@ -27,7 +27,8 @@
  *
  * NOTE:
  * Only lists that name a badge are enforced, and only for badges the catalog calls earnable: 
- * a requirement on a badge no rule or quest awards counts as met, so such an item is not locked forever. 
+ * a requirement on a badge no rule or quest awards counts as met, so such an item is not locked forever
+ * (cantrips ask for every badge enforced: see enforceUnearnable).
  * The other requirement kinds in purchase lists are not all answered by the server yet, 
  * and an unanswered kind evaluates to false, which would deny items that sell today.
  *
@@ -36,7 +37,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/22/2026
  */
 
 using System;
@@ -60,10 +61,18 @@ internal static class BadgeGate {
     internal sealed class GateContext(RequirementList requirements, IActorRef playerRef, CoreObject playerObj, Wizard wizard, IActorRef zoneRef)
         : GenericRequirementContext(requirements, playerRef, playerObj, wizard, zoneRef) { }
 
-    internal static bool Blocks(RequirementList requirements, ulong templateId, IActorRef playerRef, CoreObject playerObj, Wizard wizard, IActorRef zoneRef) {
+    /// <param name="enforceUnearnable">Enforce every badge named, even one Imlight cannot award yet (cantrips: retail
+    /// locks a rank's cantrips behind its story boss's badge, and they are not sold without it).</param>
+    internal static bool Blocks(RequirementList requirements, ulong templateId, IActorRef playerRef, CoreObject playerObj, Wizard wizard, IActorRef zoneRef,
+        bool enforceUnearnable = false) {
         var badgeNames = GetBadgeNames(requirements);
         if (badgeNames.Count == 0) {
             return false;
+        }
+
+        if (enforceUnearnable) {
+            return !RequirementDispatcher.EvaluateRequirements(requirements,
+                new GenericRequirementContext(requirements, playerRef, playerObj, wizard, zoneRef));
         }
 
         var catalog = BadgeCatalog.Current;

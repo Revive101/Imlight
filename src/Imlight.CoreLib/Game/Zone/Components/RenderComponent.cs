@@ -54,8 +54,8 @@ using Imlight.CoreLib.Game.States;
 using Imlight.CoreLib.Game.Zone.Core;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
-using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.Shared.Resources;
+using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
 namespace Imlight.CoreLib.Game.Zone.Components;
@@ -97,7 +97,14 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         => template.m_behaviors.Any(x => x is InteractableBehaviorTemplate)
         && !template.m_behaviors.Any(x => x is TeleportProximityBehaviorTemplate or PetGameBehaviorTemplate);
 
+    private RitualObjectComponent _ritual;
+    private QuestGateDoorComponent _gateDoor;
+
     public override void OnStart() {
+        // The entity's components are attached by now; these two are asked about on every player's join.
+        _ritual = Entity.GetComponentOfType<RitualObjectComponent>();
+        _gateDoor = Entity.GetComponentOfType<QuestGateDoorComponent>();
+
         // A combat minion never distance-culls; it lives only for the duel. A summoned pet
         // follows its owner, so the spawn location it would be culled by goes stale.
         _doesDistanceCheck = !Entity.IsCombatOnlyMinion
@@ -169,6 +176,13 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
             return;
         }
 
+        // A single-use ritual object the player has used is never sent to them.
+        if (wizard is not null && _ritual?.IsGoneFor(wizard) == true) {
+            _playerIgnoreBecauseDynamod[suspect] = wizard;
+
+            return;
+        }
+
         // Determine if this player meets the requirements to see the object.
         var requirementsMet = true;
         if (Entity.Info is not null && Entity.Info.m_spawnRequirements is not null) {
@@ -188,7 +202,7 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
             // See: "You cannot send MSG_ADDOBJECT in regards to an object if
             // the client has not been told about it with MSG_NEWOBJECT."
             // A quest gate door (an arena door) is built already open for a player its quest lets through.
-            var gateDoor = Entity.GetComponentOfType<QuestGateDoorComponent>();
+            var gateDoor = _gateDoor;
             // A dynamod state such as "Idle_Open" is built in the same way: sent as a change after the object,
             // it could arrive before the zone's own state and the client would animate back to that one.
             if (persistedState is not null) {
@@ -438,7 +452,7 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         ObjectStateBehavior stateBehavior = null;
         List<uint> savedStates = null;
         if (initialState is not null && CoreObjectFactory.FindBehaviorInstance(clientObj, out stateBehavior)) {
-            // Built in where the state ends: a state that moves on by itself (the Strange Portal's closing) would
+            // Built in where the state ends: a state that moves on by itself (a portal's closing) would
             // start the object at the beginning of its closing, not closed.
             initialState = StateFactory.SettledState(initialState, StateSetName(stateBehavior));
             savedStates = stateBehavior.m_stateList;
@@ -478,6 +492,20 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
 
         // A path creature's move state rides on the object: a fresh object is idle on the client.
         Entity.GetComponentOfType<PathMovementComponent>()?.SendMovementTo(player);
+    }
+
+    /// <summary>
+    /// Takes the object out of one player's world and keeps it out while they stay in the zone, as a hiding dynamod
+    /// does (a single-use ritual object, once used).
+    /// </summary>
+    internal void HideForPlayer(IActorRef player, Wizard wizard) {
+        if (_playerIgnoreBecauseDynamod.ContainsKey(player)) {
+            return;
+        }
+
+        DespawnObjectForPlayer(player);
+        _playersInRange.Remove(player);
+        _playerIgnoreBecauseDynamod[player] = wizard;
     }
 
     /// <summary>

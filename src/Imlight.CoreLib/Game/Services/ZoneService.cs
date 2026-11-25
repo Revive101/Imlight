@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty, Jeff
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -70,6 +70,7 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
     private const int ZONE_HEAL_TICK_INTERVAL_IN_SECONDS = 5;
     private const float TELEPORT_EFFECTS_TIME = 2.0f;
     private const string ENTER_ZONE_EVENT_NAME = "EnterZone";
+    private const string CANTRIP_RANK_EVENT_PREFIX = "CantripRank_";
     private const string DIALOG_ENTRY_EVENT_COMPLETION = "ENTRY";
 
     // The official server sends MSG_SERVERTRANSFER about 400 ms after the ACK; saving the wizard adds about 50 ms.
@@ -213,6 +214,19 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
 
         if (!string.Equals(completionType, DIALOG_ENTRY_EVENT_COMPLETION, StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrEmpty(entryEvent) || ZoneActor is null) {
+            return;
+        }
+
+        // "CantripRank_<n>": the wizard becomes Rank n in Cantrips if lower, which shows the HUD's cantrip (wand) button
+        // (Imlight's convention, for a dialog line's `event`). The client reports a line's event as it leaves the line,
+        // so the button is there for the line after it.
+        if (entryEvent.StartsWith(CANTRIP_RANK_EVENT_PREFIX, StringComparison.Ordinal)) {
+            if (byte.TryParse(entryEvent.AsSpan(CANTRIP_RANK_EVENT_PREFIX.Length), out var rank)
+                && GetActiveWizard() is { } novice && novice.GameStats.m_cantripLevel < rank) {
+                novice.UpdateCantripLevel(rank);
+                CantripService.SendCantripState(SessionActor.ActorRef, novice);
+            }
+
             return;
         }
 

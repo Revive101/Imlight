@@ -244,15 +244,18 @@ internal sealed class BadgeCatalog {
     }
 
     private void BuildEarnable(IEnumerable<QuestTemplate> quests) {
-        // A badge is earnable when Imlight has a way to award it: a kill counter,
-        // an auto-add rule, a quest result or another earnable badge's result.
+        // A badge is earnable when Imlight has a way to award it: a kill counter, an auto-add rule, a quest result,
+        // another earnable badge's result, or its own code (the cantrip ranks).
         var killCounterKeys = _counterKeysByAdjective.Values.SelectMany(keys => keys).ToHashSet(StringComparer.Ordinal);
         var questAwarded = QuestBadgeAwards.Find(quests).Select(StringHash.Compute).ToHashSet();
         var autoAdded = AutoAddRecords.Select(d => d.Id).ToHashSet();
+        // The cantrip rank badges above the first, which CantripService awards as cantrip XP raises the rank.
+        var codeAwarded = Enumerable.Range(2, 9).Select(rank => StringHash.Compute($"Level{rank:00}-Cantrips")).ToHashSet();
 
         foreach (var definition in Records.Where(d => !d.Retired)) {
             var hasKillCounter = definition.Max > 0 && killCounterKeys.Contains(GetCounterKey(definition));
-            if (hasKillCounter || autoAdded.Contains(definition.Id) || questAwarded.Contains(definition.Id)) {
+            if (hasKillCounter || autoAdded.Contains(definition.Id) || questAwarded.Contains(definition.Id)
+                || codeAwarded.Contains(definition.Id)) {
                 _earnable.Add(definition.Id);
             }
         }

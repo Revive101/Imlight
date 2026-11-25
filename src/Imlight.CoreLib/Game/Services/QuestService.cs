@@ -38,6 +38,7 @@
 
 using Akka.Actor;
 using Imcodec.CoreObject;
+using Imlight.CoreLib.Game.Spells;
 using Imlight.CoreLib.Shared.Resources;
 using Imcodec.Cryptography;
 using Imcodec.MessageLayer.Generated;
@@ -1043,8 +1044,14 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         CompleteAutoGoals(questInstance, startGoals);
 
-        // Init quest start results.
+        // Init quest start results. Spells they teach are shown in the learned-spells window ("You learned: ..."),
+        // as quest rewards are: the cantrips Abner's and Hampshire's tutorials give on accepting.
         var startResults = qTemplate.m_startResults;
+        var wizard = GetActiveWizard();
+        var newSpells = (startResults?.m_results ?? []).OfType<ResLearnSpell>()
+            .Select(result => result.m_templateID)
+            .Where(id => wizard is not null && !wizard.SpellbookBehavior.HasSpell(id))
+            .ToList();
         ResultDispatcher.ExecuteResults(
             actorContext: Context,
             results: startResults,
@@ -1054,6 +1061,10 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             questName: questInstance.QuestName,
             skipWorldEffects: !ClaimInstanceStep(InstanceQuestClaimKind.QuestStart, questInstance.QuestName, "")
         );
+
+        if (newSpells.Count > 0 && wizard is not null) {
+            SpellTeacher.AnnounceLearned(SessionActor.ActorRef, wizard, newSpells);
+        }
     }
 
     private void SendQuestResumeMessage(QuestTemplate qTemplate, QuestInstance qInstance) {
@@ -1812,10 +1823,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
                 }
             }
 
-            loot.Add(new AddSpellLootInfo {
-                m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
-                m_spellID = learnSpell.m_templateID,
-            });
+            loot.Add(SpellTeacher.LootInfo(learnSpell.m_templateID));
         }
     }
 
@@ -2231,14 +2239,6 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return false;
         }
 
-        Imcodec.IO.ByteString questTags = "";
-        var questTagList = GetClientTagList([]);
-        if (questTagList.m_clientTags.Count > 0 && !_goalSerializer.Serialize(questTagList, 1, out questTags)) {
-            Logger.Error("The client tags of quest '{Quest}' could not be serialized, so they are left out.",
-                Logger.Args(qTemplate.m_questName));
-            questTags = "";
-        }
-
         var associatedWorlds = GetAssociatedWorlds(qTemplate);
         if (!_goalSerializer.Serialize(associatedWorlds, 1, out var serializedWorlds)) {
             Logger.Error("The worlds of quest '{Quest}' could not be serialized, so the quest is not shown.",
@@ -2259,7 +2259,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             QuestMadlibs = madLibData,
             GoalData = "", // This field is empty per packet captures.
             Rewards = serializedRewards,
-            ClientTags = questTags,
+            ClientTags = "",   // quests carry no client tags (goals do)
             AssociatedWorlds = serializedWorlds,
             NoQuestHelper = qTemplate.m_noQuestHelper ? (byte) 1 : (byte) 0,
             Mainline = qTemplate.m_mainline ? (byte) 1 : (byte) 0,

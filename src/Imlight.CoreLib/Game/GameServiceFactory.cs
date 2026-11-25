@@ -66,6 +66,7 @@ public class GameServiceFactory : ServiceFactory {
         typeof(AuctionHouseService),
         typeof(DynaModService),
         typeof(CantripService),
+        typeof(TieredSpellService),
         typeof(TrainService),
         typeof(PetService),
         typeof(HatchingService),

@@ -33,4 +33,11 @@ public class NpcDropTable {
     /// </summary>
     public List<string> DropTableNames { get; set; } = [];
 
+    /// <summary>
+    /// The world whose zones this entry is for (a zone path's first part, such as "Darkmoor"), or none for every zone.
+    /// A chest template many worlds place (Wizard City's silver chest) gets one entry per world that has its own
+    /// loot; an entry for the chest's world comes before the template's own.
+    /// </summary>
+    public string World { get; set; }
+
 }

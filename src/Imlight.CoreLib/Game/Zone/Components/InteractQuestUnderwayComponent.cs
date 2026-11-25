@@ -215,8 +215,9 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
             var hasQuest = wizard.HasQuest(quest.m_questName);
             var hasCompleted = wizard.HasCompletedQuest(quest.m_questName);
 
-            // Only show underway wizbang if player has the quest but hasn't completed it.
-            if (hasQuest && !hasCompleted) {
+            // Only show underway wizbang if player has the quest but hasn't completed it. A quest with no reminder
+            // lines offers nothing (pressing X goes straight to the NPC's shop or training).
+            if (hasQuest && !hasCompleted && HasUnderwayLines(quest)) {
                 state.UnderwayQuests.Add(quest);
             }
         }
@@ -225,6 +226,10 @@ internal sealed class InteractQuestUnderwayComponent(ZoneEntity entity)
 
         return state;
     }
+
+    private static bool HasUnderwayLines(QuestTemplate quest)
+        => (quest.m_dialogList as ActorDialogList)?.m_dialogs?
+            .FirstOrDefault(de => de.m_dialogTag == "Underway")?.m_dialogEntries is { Count: > 0 };
 
     private void ShowQuestUnderwayDialog(IActorRef playerActor, QuestTemplate quest) {
         var dialogList = quest.m_dialogList as ActorDialogList;

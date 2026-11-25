@@ -32,6 +32,12 @@ public static class NpcDropTableCollection {
         => SpiralDB.TryGetNpcDropTable(templateID, out npcDropTable);
 
     /// <summary>
+    /// Attempts to retrieve a template's drop table for one world's zones (by a zone path, "Darkmoor/DM_Z01_Graveholm").
+    /// </summary>
+    public static bool TryGetDropTable(ulong templateID, string zonePath, out NpcDropTable npcDropTable)
+        => SpiralDB.TryGetNpcDropTable(templateID, zonePath?.Split('/')[0], out npcDropTable);
+
+    /// <summary>
     /// Preloads the drop tables.
     /// SpiralDB loads all data at boot; this is a no-op kept for API compatibility.
     /// </summary>
