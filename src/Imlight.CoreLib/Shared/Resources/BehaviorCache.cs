@@ -17,6 +17,7 @@
  */
 
 
+using System.Collections.Generic;
 using Imcodec.ObjectProperty.Attributes;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.CoreLib.Game.Rentals;
@@ -170,6 +171,15 @@ public static class BehaviorCache {
         0x5FCD9562 => new WizardClientDuelBehavior(),
         _ => null,
     };
+
+    // Behaviors the client instantiates as a plain BehaviorInstance, having no class of their own (no RTTI in
+    // WizardGraphicalClient r814545): InteractableBehavior (the Monstrodome's).
+    private static readonly HashSet<uint> s_classlessBehaviors = [0x71CFC0F9];
+
+    /// <summary>
+    /// True for a behavior the client keeps as a plain BehaviorInstance.
+    /// </summary>
+    public static bool IsClasslessBehavior(uint hash) => s_classlessBehaviors.Contains(hash);
 
     [PropertySerializationTarget]
     public record PathMovementBehavior : BehaviorInstance {

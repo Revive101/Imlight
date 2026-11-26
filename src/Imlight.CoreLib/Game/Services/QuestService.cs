@@ -89,8 +89,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     }
 
     private static readonly TimeSpan PENDING_GOAL_DIALOG_TIMEOUT = TimeSpan.FromMinutes(2);
-    // A dungeon's own quest is of type "Encounter": the client's quest page shows its sigil (imgEncounter,
-    // GUI/QuestButtons/Quest_Instance.dds) when WizQuestData.m_type is the string ID of that name.
+    // A dungeon's own quest is of type "Encounter": the client's quest page shows its sigil when WizQuestData.m_type
+    // is the string ID of that name.
     private static readonly uint s_encounterQuestType = StringHash.Compute("Encounter");
     private static readonly TimeSpan PERSONA_TRANSITION_DELAY = TimeSpan.Zero;
 
@@ -125,8 +125,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
     /// <summary>
     /// The results of a completed goal that wait for its completion dialog to close: what puts something on the
-    /// player's screen or sets off the zone's triggers (MSG_COMPLETEDIALOG). Kisai's duel posts the event of the
-    /// tournament ranking, which must follow Benedict's words after the duel, not cover them.
+    /// player's screen or sets off the zone's triggers (MSG_COMPLETEDIALOG). A duel's goal that posts a zone event
+    /// (a tournament's ranking) must follow the words after the duel, not cover them.
     /// </summary>
     private sealed record ResultsAfterDialog(ulong QuestId, ulong GoalId, ResultList Results, string QuestName,
         string GoalName, bool SkipWorldEffects);
@@ -609,21 +609,25 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
     [MessageHandler(typeof(WIZARD_12_PROTOCOL.MSG_REQUESTQUESTDIALOG))]
     private void ReceiveRequestQuestDialog(WIZARD_12_PROTOCOL.MSG_REQUESTQUESTDIALOG message) {
-        // The quest log's review button: the client names the quest by the hash of its name, and is sent the
-        // conversation in which the quest was offered ("Prep"), followed by that of each goal finished so far
-        // (its "Review" lines, then "Completion"), in the order the quest gives its goals.
+        // The quest log's review button: the client names the quest by its template's m_questNameID (the hash of
+        // its retail name, which a quest with a name of its own keeps), and is sent the conversation
+        // in which the quest was offered ("Prep"), followed by that of each goal finished so far, in the order
+        // the quest gives its goals.
         var wizard = GetActiveWizard();
         var qInstance = wizard.QuestBehavior.CurrentQuestInstances
-            .FirstOrDefault(q => q is not null && StringHash.Compute(q.QuestName) == message.QuestNameID);
+            .FirstOrDefault(q => q is not null && (StringHash.Compute(q.QuestName) == message.QuestNameID
+                || GetQuestTemplate(q.QuestName)?.m_questNameID == message.QuestNameID));
         var qTemplate = qInstance is null ? null : GetQuestTemplate(qInstance.QuestName);
         var prep = FindDialogue(qTemplate?.m_dialogList, "Prep");
         var finished = qTemplate is null ? [] : GoalsInPlayOrder(qTemplate)
             .Where(g => qInstance.IsGoalCompleted(g.m_goalName))
-            // A goal's Review lines (never shown in play: what its zone said meanwhile, such as a boss's words
-            // before its duel), then the lines it completed with.
+            // A goal's lines as play showed them: its Prep as it started, its Review lines (never shown in play:
+            // what its zone said meanwhile, such as a boss's words before its duel), then the lines it completed
+            // with (a talk goal's Hyperlink conversation when it has no Completion).
             .SelectMany(g => new[] {
+                FindDialogue(g.m_dialogList, "Prep"),
                 FindDialogue(g.m_dialogList, GOAL_REVIEW_DIALOG_TAG),
-                FindDialogue(g.m_dialogList, GOAL_COMPLETION_DIALOG_TAG),
+                FindGoalCompletionDialogue(g),
             })
             .Where(dialog => dialog?.m_dialogEntries is { Count: > 0 })
             .ToList();
@@ -1045,7 +1049,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         CompleteAutoGoals(questInstance, startGoals);
 
         // Init quest start results. Spells they teach are shown in the learned-spells window ("You learned: ..."),
-        // as quest rewards are: the cantrips Abner's and Hampshire's tutorials give on accepting.
+        // as quest rewards are (a cantrip a quest gives on accepting).
         var startResults = qTemplate.m_startResults;
         var wizard = GetActiveWizard();
         var newSpells = (startResults?.m_results ?? []).OfType<ResLearnSpell>()
@@ -1268,7 +1272,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             SendCompleteGoal(questInstance.ID, gInstance.ID);
         }
 
-        // A sigil can open on a goal (the Tower of the Helephant's opens once its "go to the tower" goal is done).
+        // A sigil can open on a goal (once a goal that leads to its dungeon is done).
         NotifyQuestsChanged(wizard);
 
         if (completion != GoalCompletion.CatchUp) {
@@ -2249,7 +2253,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         qSendMsg = new QUEST_MESSAGES_52_PROTOCOL.MSG_SENDQUEST {
             QuestID = questId,
-            QuestNameID = StringHash.Compute(qTemplate.m_questName),
+            QuestNameID = Madlibs.GoalNameIds.Of(qTemplate),
             // Imlight's dungeon quests are the ones a zone requirement marks.
             QuestType = DungeonQuestIndex.IsDungeonQuest(qTemplate.m_questName) ? s_encounterQuestType : 0u,
             QuestLevel = qTemplate.m_questLevel,

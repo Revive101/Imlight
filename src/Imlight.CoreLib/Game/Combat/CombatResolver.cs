@@ -192,6 +192,12 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
     public QueuedCombatAction GetQueuedAction(CombatDuelSubCircle caster)
         => _queuedCombatActions.FirstOrDefault(a => a.SpellCaster == caster);
 
+    /// <summary>
+    /// Drops the move a caster queued this round (a minion dismissed during planning).
+    /// </summary>
+    public void RemoveQueuedAction(CombatDuelSubCircle caster)
+        => _queuedCombatActions.RemoveAll(a => a.SpellCaster == caster);
+
     private bool IsActing(CombatDuelSubCircle circle)
         => ActingTeam is null || circle.OccupiedTeam == ActingTeam;
 
@@ -242,6 +248,14 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
         var instantCinematics = _subCircles[0]._duelActor.CheatInstantCinematics;
 
         foreach (var action in _queuedCombatActions) {
+            // A caster that left the duel after queuing its move (a dismissed minion) has no participant: skip it.
+            if (!action.SpellCaster.Occupied) {
+                Logger.Debug("Duel {0} | Slot {1} | Caster left the duel. Skipping action.",
+                    Logger.Args(_duel.m_duelID.Full, action.SpellCaster.SlotIndex));
+
+                continue;
+            }
+
             // If the caster is dead, skip this action.
             if (!action.SpellCaster.IsAlive) {
                 Logger.Debug("Duel {0} | Slot {1} | Caster is dead. Skipping action.",

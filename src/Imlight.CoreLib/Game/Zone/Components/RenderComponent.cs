@@ -92,10 +92,11 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
 
     // An object a player interacts with but that draws nothing of its own (a fountain's state object, standing on the
     // fountain the zone draws) is still sent: the client offers no interaction with an object it does not hold. House
-    // doors and pet game rooms are sent by their own components.
+    // doors, the housing return and pet game rooms are sent by their own components.
     private static bool IsUnrenderedInteractable(GameObjectTemplate template)
         => template.m_behaviors.Any(x => x is InteractableBehaviorTemplate)
-        && !template.m_behaviors.Any(x => x is TeleportProximityBehaviorTemplate or PetGameBehaviorTemplate);
+        && !template.m_behaviors.Any(x => x is TeleportProximityBehaviorTemplate or PetGameBehaviorTemplate)
+        && !HousingReturnComponent.ShouldAttachToEntity(template);
 
     private RitualObjectComponent _ritual;
     private QuestGateDoorComponent _gateDoor;

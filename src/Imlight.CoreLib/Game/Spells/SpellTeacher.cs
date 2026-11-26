@@ -82,11 +82,22 @@ internal static class SpellTeacher {
     }
 
     /// <summary>
-    /// True when the wizard can pay for a cantrip and has the rank it needs: its gold cost (the template's m_baseCost)
-    /// and its trainer entry's Level as a cantrip rank. The trainer window and the purchase both ask this.
+    /// True for a spell trained for gold (its template's m_baseCost), not training points, at a rank its trainer entry's
+    /// Level gives: a cantrip (cantrip rank) or a Monstrology Extract spell (Monstrology rank). Their trainers are the
+    /// client's MonsterMagicTrainingService, whose window prices in gold.
     /// </summary>
-    internal static bool MeetsCantripTerms(Wizard wizard, int entryLevel, CantripsSpellTemplate cantrip)
-        => wizard.GameStats.m_cantripLevel >= entryLevel && wizard.GameStats.m_currentGold >= cantrip.m_baseCost;
+    internal static bool IsTrainedForGold(SpellTemplate spell)
+        => spell is CantripsSpellTemplate || Monstrology.MonstrologyProgress.IsExtractSpell(spell);
+
+    /// <summary>
+    /// True when the wizard can pay for a spell trained for gold and has the rank its trainer entry's Level gives. The
+    /// trainer window and the purchase both ask this.
+    /// </summary>
+    internal static bool MeetsGoldTerms(Wizard wizard, int entryLevel, SpellTemplate spell) {
+        int rank = spell is CantripsSpellTemplate ? wizard.GameStats.m_cantripLevel : wizard.GameStats.m_monsterMagicLevel;
+
+        return rank >= entryLevel && wizard.GameStats.m_currentGold >= spell.m_baseCost;
+    }
 
     /// <summary>
     /// Shows the client's loot window listing spells just learned ("You learned: ..." in the chat), for spells taught

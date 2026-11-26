@@ -555,6 +555,12 @@ public static class WizardCollection {
         });
     }
 
+    public static void UpdateCharacterMonsterTome(Wizard wizard) {
+        UpdateCharacter(wizard.CharId, character =>
+            character.MonsterTome = wizard.MonsterTome
+        );
+    }
+
     public static void UpdateCharacterCSWishlist(Wizard wizard) {
         UpdateCharacter(wizard.CharId, character =>
             character.CrownShopWishlist = wizard.CrownShopWishlist

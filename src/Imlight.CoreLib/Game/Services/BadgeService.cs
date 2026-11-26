@@ -33,7 +33,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 11/22/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -108,12 +108,16 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
         var changes = message.Kind switch {
             BadgeEventKind.Award => new BadgeEngine(wizard, catalog).Execute(engine => engine.Award(message.BadgeId)),
             BadgeEventKind.Recheck => Recheck(wizard, catalog),
-            BadgeEventKind.Count => Count(wizard, catalog, catalog.GetCounterKeysForAdjective(message.Adjective).ToDictionary(key => key, _ => 1UL)),
+            BadgeEventKind.Count => Count(wizard, catalog, catalog.GetCounterKeysForAdjective(message.Adjective).ToDictionary(key => key, _ => (ulong) Math.Max(message.Amount, 1))),
             _ => BadgeEngine.Changes.None
         };
 
         if (message.Kind == BadgeEventKind.Award) {
             WarnIfUnknown(wizard, catalog, message.BadgeId);
+            // A Monstrology rank badge makes the wizard that rank (its rank badges come back here, already held).
+            if (Monstrology.MonstrologyProgress.TryGetBadgeRank(message.BadgeId, out var monstrologyRank)) {
+                Monstrology.MonstrologyProgress.RaiseRank(SessionActor.ActorRef, wizard, monstrologyRank);
+            }
         }
 
         FinishChanges(wizard, changes, sendBatches: true);
@@ -307,7 +311,7 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
     [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGELOOT))]
     private void ReceiveRequestBadgeLoot(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGELOOT message) {
         // Clicking a badge with a reward asks for its loot; the client opens the badge's details (with the Claim
-        // button) only on this reply. Unanswered, the badge could not be clicked (Hogged the Spotlight).
+        // button) only on this reply. Unanswered, the badge could not be clicked.
         var catalog = BadgeCatalog.Current;
         if (!catalog.IsReady || GetActiveWizard() is not { } wizard) {
             return;
@@ -367,7 +371,7 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
         });
     }
 
-    // What the badge's details show as its reward: everything its loot table lists (Hogged the Spotlight's one key).
+    // What the badge's details show as its reward: everything its loot table lists.
     private static DropTableResult PreviewRewardLoot(string tableName) {
         var preview = new DropTableResult { DropTableId = tableName ?? string.Empty };
         if (string.IsNullOrWhiteSpace(tableName) || DropTableCollection.GetDropTable(tableName) is not { } table) {

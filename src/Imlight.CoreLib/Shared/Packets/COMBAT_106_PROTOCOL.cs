@@ -187,6 +187,17 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public ulong[] MobTemplateIds;
 
         /// <summary>
+        /// Monstrology Animus this player extracted (by creature template) and the XP for it.
+        /// </summary>
+        public Dictionary<uint, int> ExtractedAnimus;
+        public int MonstrologyXp;
+
+        /// <summary>
+        /// The creatures were a Monstrodome's echoes: the win pays their gold only.
+        /// </summary>
+        public bool EchoDuel;
+
+        /// <summary>
         /// Character IDs of every player who fought in the duel, the winner included.
         /// </summary>
         public ulong[] AllyCharIds;
@@ -310,6 +321,19 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
 
         public IActorRef Actor;
         public uint School;
+
+    }
+
+    /// <summary>
+    /// A player asks to dismiss their summoned minion (the client's MSG_DISMISS_SUMMON, with a sub-circle).
+    /// </summary>
+    internal sealed class MSG_ACTORDISMISSSUMMON : IServerMessage {
+
+        public byte MessageOrder => 30;
+        public byte ServiceID => 106;
+
+        public IActorRef Actor;
+        public uint SubCircle;
 
     }
 

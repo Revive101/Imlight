@@ -145,6 +145,12 @@ public class Wizard {
     [JsonIgnore] public List<GameEffectBase> GameEffects = [];
     [JsonIgnore] private int _lastEffectInternalId = -1;
     [JsonIgnore] public string GameServerIp;
+
+    /// <summary>
+    /// The DynamicServerProcID the client was given for the zone it is in: the top 16 bits of the global ids it gives the
+    /// objects it builds itself, such as a house's placed objects.
+    /// </summary>
+    [JsonIgnore] public uint ServerProcId;
     [JsonIgnore] public ushort GameServerPort;
     [JsonIgnore] public string QueuedZoneName;
     [JsonIgnore] public string QueuedZoneLocation;
@@ -183,6 +189,11 @@ public class Wizard {
     public ByteString RadialMenu3Data { get; set; } = new ByteString();
 
     public ByteString CrownShopWishlist { get; set; }
+
+    /// <summary>
+    /// The Monstrology tome: each creature collected (by its key, MonsterTome) and the Animus collected from it.
+    /// </summary>
+    public Dictionary<uint, int> MonsterTome { get; set; } = [];
     /// <summary>
     /// Tracks hatched pets for MSG_PETTOMEPETADDED. Key: pet global ID, Value: pet template ID.
     /// Runtime-only; not persisted (the pet tome behavior blob handles persistence).
@@ -450,6 +461,30 @@ public class Wizard {
 
     public void UpdateCantripXP(int cantripXP) {
         GameStats.m_cantripXP = cantripXP;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
+    /// <summary>
+    /// Adds Animus of a creature to the Monstrology tome, and saves it.
+    /// </summary>
+    public void AddMonsterAnimus(uint creatureKey, int animus) {
+        MonsterTome ??= [];
+        // A creature enters the tome only when collected; once in, it stays (at 0 when all is spent).
+        if (animus <= 0 && !MonsterTome.ContainsKey(creatureKey)) {
+            return;
+        }
+
+        MonsterTome[creatureKey] = Math.Max(0, MonsterTome.GetValueOrDefault(creatureKey) + animus);
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterMonsterTome(this);
+    }
+
+    public void UpdateMonsterMagic(byte level, int xp) {
+        GameStats.m_monsterMagicLevel = level;
+        GameStats.m_monsterMagicXP = xp;
 
         // Persistent save.
         WizardCollection.UpdateCharacterGameStats(this);

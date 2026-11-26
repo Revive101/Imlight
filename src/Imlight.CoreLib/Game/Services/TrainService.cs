@@ -103,8 +103,8 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
-        if (spellTemplate is CantripsSpellTemplate cantrip) {
-            TrainCantrip(wizard, spellEntry, cantrip);
+        if (SpellTeacher.IsTrainedForGold(spellTemplate)) {
+            TrainForGold(wizard, spellEntry, spellTemplate);
 
             return;
         }
@@ -150,18 +150,18 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
     }
 
     /// <summary>
-    /// A cantrip costs gold, its template's m_baseCost, not training points, and needs the cantrip rank its entry's
-    /// Level gives (the training window's "Lvl" column).
+    /// A spell trained for gold (a cantrip, an Extract spell) costs its template's m_baseCost, not training points, and
+    /// needs the rank its entry's Level gives (the training window's "Lvl" column).
     /// </summary>
-    private void TrainCantrip(Wizard wizard, NPCSpellEntry spellEntry, CantripsSpellTemplate cantrip) {
-        if (!SpellTeacher.MeetsCantripTerms(wizard, spellEntry.Level, cantrip)
+    private void TrainForGold(Wizard wizard, NPCSpellEntry spellEntry, SpellTemplate spell) {
+        if (!SpellTeacher.MeetsGoldTerms(wizard, spellEntry.Level, spell)
             || SpellTeacher.TryTeach(SessionActor.ActorRef, wizard, (uint) spellEntry.TemplateID) != SpellTeachResult.Learned) {
             SendTrainingRefused(spellEntry.TemplateID);
 
             return;
         }
 
-        LootGranter.UpdateWizardGold(SessionActor.ActorRef, wizard, -cantrip.m_baseCost);
+        LootGranter.UpdateWizardGold(SessionActor.ActorRef, wizard, -spell.m_baseCost);
 
         // The client's completion, as for other spells: its "New Spell" window.
         SendToSocket(new WIZARD_12_PROTOCOL.MSG_SPELLTRAINCOMPLETE {

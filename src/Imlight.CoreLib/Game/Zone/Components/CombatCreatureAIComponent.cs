@@ -249,17 +249,21 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
             return;
         }
 
-        // A minion has no world to return to: remove and delete now, no death-animation timer.
+        // A minion has no world to return to: remove and delete now, no death-animation timer. Its own ID: at the end of
+        // the duel the circle may already have been emptied.
         if (_currentSubCircle?.IsSummonedMinion == true) {
             _currentDuelComponent.ZoneBroadcast(new DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATREMOVE {
                 DuelID = _currentDuelComponent.SigilId,
-                ParticipantID = _currentSubCircle.ParticipantObject.m_globalID
+                ParticipantID = Entity.ActiveGameObject.m_globalID
             });
             _sentFinalKill = true;
             Entity.DeleteObject();
 
-            // Free the sub-circle so a future summon can reuse the slot.
-            CombatDuelComponent.OnMinionRemoved(_currentSubCircle);
+            // Free the sub-circle so a future summon can reuse the slot, unless a newer minion holds it already.
+            var holder = _currentSubCircle.ParticipantObject;
+            if (holder is null || holder.m_globalID == Entity.ActiveGameObject.m_globalID) {
+                CombatDuelComponent.OnMinionRemoved(_currentSubCircle);
+            }
 
             return;
         }

@@ -150,6 +150,18 @@ internal class SpellFactory : RootDirectoryResourceSingleton<SpellFactory>, IMem
     }
 
     /// <summary>
+    /// Every spell template whose file is under the folder (as "Spells/MonsterMagicTC/"), with its template ID.
+    /// </summary>
+    internal static IEnumerable<(uint TemplateId, SpellTemplate Template)> TemplatesIn(string folder) {
+        foreach (var (hash, path) in s_spellTemplatePaths) {
+            if (path.StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+                    && s_templateIdByPath.Value.TryGetValue(path, out var templateId)) {
+                yield return (templateId, s_spellTemplates[hash]);
+            }
+        }
+    }
+
+    /// <summary>
     /// Resolves a spell name (a spell template's m_name) to its template ID, or 0.
     /// </summary>
     internal static uint GetTemplateIdByName(string spellName)

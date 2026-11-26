@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using Imcodec.ObjectProperty.TypeCache;
@@ -128,6 +128,13 @@ internal static class CombatActionResolver {
             ApplyEffectToTargets(state, chosenEffect, action.SelectedTarget, false, ref combatAction);
         }
 
+        // A damage spell enchanted with a Monstrology Extract card extracts Animus from the creatures it hit.
+        if (action.Spell.m_enchantment != 0) {
+            foreach (var damaged in state.DamagedTargets) {
+                Monstrology.MonstrologyExtraction.OnHit(action.SpellCaster, damaged, action.Spell.m_enchantment, !damaged.IsAlive);
+            }
+        }
+
         spellWorthCasting = state.SpellWorthCasting;
         charmsAffectingThisSpell = state.Charms;
 
@@ -164,6 +171,7 @@ internal static class CombatActionResolver {
         public float CritMultiplier { get; init; }
         public List<SpellEffect> Charms { get; set; } = [];
         public List<int> CritEligibleTargetSlots { get; } = [];
+        public HashSet<CombatDuelSubCircle> DamagedTargets { get; } = [];
         public bool SpellWorthCasting { get; set; }
         public float CinematicTime { get; set; }
 
@@ -194,6 +202,10 @@ internal static class CombatActionResolver {
         // Inform each of the targets of this spell that they've been targeted by this effect.
         UpdateCombatActionTargets(ref combatAction, targets);
         InformDuelParticipantsOfEffect(action.SpellCaster, targets, effect);
+
+        if (effect.m_effectType is kSpellEffects.kDamage or kSpellEffects.kDamagePerTotalPipPower) {
+            state.DamagedTargets.UnionWith(targets);
+        }
 
         // The effect types CombatEffectApplicator applies critMultiplier to.
         if (effect.m_effectType is kSpellEffects.kDamage
@@ -387,8 +399,8 @@ internal static class CombatActionResolver {
         }
 
         // A global effect (a bubble) aims at nobody, yet its cast lists the caster; beside real targets that shows the
-        // spell hitting the caster too: Infestation (damage, then a global outgoing-damage bubble) struck its own
-        // spider. A spell whose other effects reach the caster's side keeps it.
+        // spell hitting the caster too (a damage spell that also casts a global bubble would strike its own caster).
+        // A spell whose other effects reach the caster's side keeps it.
         var reachesOwnSide = spellTemplate.m_effects.Any(x => x.m_effectTarget is kEffectTarget.kFriendlyTeam
             or kEffectTarget.kFriendlyTeamAllAtOnce or kEffectTarget.kFriendlySingle or kEffectTarget.kFriendlySingleNotMe);
         if (combatAction.m_targetSubcircleList.Count > 1 && !reachesOwnSide

@@ -41,6 +41,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Akka.Actor;
 using Imcodec.Cryptography;
 using Imcodec.MessageLayer.Generated;
@@ -66,8 +67,8 @@ internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityCompon
     // Wooden chests whose names are not "<World>-Chest-Common-NNN": Marleybone's MB_BB_Chest1, the raids' and
     // Mirage's MR-Chest-Wood.
     private static readonly uint[] s_treasureChestTemplateIDs = [77884, 1562742, 1397134];
-    private static readonly System.Text.RegularExpressions.Regex s_woodenChestName =
-        new(@"^[A-Za-z0-9]+-Chest(Underwater)?-Common-\d+$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly Regex s_woodenChestName =
+        new(@"^[A-Za-z0-9]+-Chest(Underwater)?-Common-\d+$", RegexOptions.Compiled);
     private static readonly uint s_openSoundTemplateID = 1374674914;
     private readonly TimeSpan _chestOpenAnimationTimeSpan = TimeSpan.FromSeconds(ANIMATION_TIME);
 

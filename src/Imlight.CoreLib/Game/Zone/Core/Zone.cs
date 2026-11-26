@@ -35,7 +35,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/18/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -76,6 +76,11 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     /// <see cref="World.InstanceContainer"/>) rather than a shared public zone.
     /// </summary>
     public bool IsInstance { get; }
+
+    /// <summary>
+    /// The owner of the instance this zone is in: a character, or the item of a Monstrodome whose arena it is; 0 for a shared zone.
+    /// </summary>
+    public ulong OwnerCharId { get; }
 
     /// <summary>
     /// The requirements of the entrance trigger behind each trigger-spawned gauntlet door of this zone
@@ -125,6 +130,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     private readonly IActorRef _volumeSupervisor;
     private readonly IActorRef _triggerSupervisor;
     private readonly IActorRef _pathSupervisor;
+    private readonly IActorRef _monstrodomeSupervisor;
     private readonly Stopwatch _zoneLoadTimer;
     private readonly Dictionary<IActorRef, IServerMessage> _pendingPlayerEvents = [];
     private readonly HashSet<ushort> _mobileIdMap = [];
@@ -150,11 +156,13 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     /// <param name="dynamicZoneId">The dynamic zone ID of the zone.</param>
     /// <param name="isInstance">Whether this zone is a private, per-owner instance.</param>
     /// <param name="questProgress">The quest progress shared by the zones of one instance container; null for a zone of its own.</param>
-    public Zone(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null) {
+    /// <param name="ownerCharId">The character whose instance this is; 0 for a shared zone.</param>
+    public Zone(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null, ulong ownerCharId = 0) {
         this.ScriptState = new ZoneScriptState(questProgress);
         this.ZonePath = zonePath;
         this._dynamicZoneId = dynamicZoneId;
         this.IsInstance = isInstance;
+        this.OwnerCharId = ownerCharId;
         this._isLoading = true;
         this._zoneLoadTimer = new Stopwatch();
 
@@ -173,6 +181,12 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _statueSupervisor = CreateSupervisor<ZoneStatueSupervisor>();
         _supervisors.Add(_statueSupervisor);
 
+        // A Monstrodome's arena stands the owner's creatures, as echoes, at its sigil.
+        if (isInstance && ownerCharId != 0 && Housing.Items.Monstrodome.IsArenaZone(zonePath)) {
+            _monstrodomeSupervisor = CreateSupervisor<ZoneMonstrodomeSupervisor>();
+            _supervisors.Add(_monstrodomeSupervisor);
+        }
+
         Timers.StartPeriodicTimer("flush-moves", new ZONE_102_PROTOCOL.MSG_FLUSHMOVES(),
             TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
 
@@ -183,8 +197,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     }
 
     // Props
-    public static Props Props(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null)
-        => Akka.Actor.Props.Create(() => new Zone(zonePath, dynamicZoneId, isInstance, questProgress))
+    public static Props Props(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null,
+                              ulong ownerCharId = 0)
+        => Akka.Actor.Props.Create(() => new Zone(zonePath, dynamicZoneId, isInstance, questProgress, ownerCharId))
             .WithMailbox("akka.actor.mailbox.zone-priority");
 
     protected override void PreRestart(Exception reason, object message) {
@@ -617,6 +632,8 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         if ((message.Targets & ZoneBroadcastTarget.Volumes)  != 0) _volumeSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Triggers) != 0) _triggerSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Paths)    != 0) _pathSupervisor.Forward(message);
+        // A Monstrodome arena's echoes are creatures, reached as the creatures of a path are.
+        if ((message.Targets & ZoneBroadcastTarget.Paths)    != 0) _monstrodomeSupervisor?.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Sigils)   != 0) _sigilSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Statues)  != 0) _statueSupervisor.Forward(message);
     }
@@ -639,7 +656,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         }
 
         // An instance the character kept may still hold a creature that a quest has since despawned from
-        // another zone (Bleys stays in his arena until Benedict is talked to in the hall). Shared zones
+        // another zone (an opponent who stays in its room until an NPC elsewhere is talked to). Shared zones
         // keep theirs: removing it there would take it from everyone.
         if (!IsInstance) {
             return;

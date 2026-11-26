@@ -41,7 +41,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -258,8 +258,8 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             return;
         }
 
-        // The trigger names who fights, so the sigil's enemy count for one player (two here) does not hold them out:
-        // only the four monster circles do. Chester and both his minions fight a lone wizard.
+        // The trigger names who fights, so the sigil's enemy count for one player does not hold them out: only the
+        // four monster circles do. A boss and both its minions can fight a lone wizard.
         var playerIsHere = SubCircles.Any(x => x is not null && x.Occupied && x.ParticipantActor == message.PlayerActor);
         if (playerIsHere && !IsParticipant(message.CreatureActor) && GetAvailableSubCircleTeamCreature() is not null) {
             AddParticipant(message.CreatureObject, message.CreatureActor);
@@ -442,6 +442,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         SendCombatPips();
         SendCombatHealth();
         SendCombatUI(PlanningSeconds);
+        EnactActionOnSubCircles(Monstrology.MonstrologyExtraction.EndRound);
 
         // Re-telegraph minion AI moves now that the planning HUD exists.
         ResendMinionMoveSelections();
@@ -569,15 +570,22 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         _tutorialDirector.OnCombatMoveQueued();
 
-        // If by this point all participants have inputted their moves, we can start the next phase.
-        var participantCount = AlivePlayerCount + AliveCreatureCount;
-        if (CombatResolver.HaveAllParticipantsEnqueuedActions()) {
-            _awaitingCombatMoves = false;
+        EndPlanningIfAllMoved();
+    }
 
-            // Adding a new timer will cancel the old one.
-            var delay = TimeSpan.FromSeconds(1);
-            Timers.StartSingleTimer(PLANNING_TIME_KEY, new COMBAT_106_PROTOCOL.MSG_PLANNINGPHASEOVER(), delay);
+    /// <summary>
+    /// Once every participant has a move queued, planning ends a second later instead of at its timer.
+    /// </summary>
+    private void EndPlanningIfAllMoved() {
+        if (!CombatResolver.HaveAllParticipantsEnqueuedActions()) {
+            return;
         }
+
+        _awaitingCombatMoves = false;
+
+        // Adding a new timer will cancel the old one.
+        var delay = TimeSpan.FromSeconds(1);
+        Timers.StartSingleTimer(PLANNING_TIME_KEY, new COMBAT_106_PROTOCOL.MSG_PLANNINGPHASEOVER(), delay);
     }
 
     [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_PLANNINGPHASEOVER))]
@@ -1033,6 +1041,14 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         _isActive = true;
         ReserveCirclesForGroupOf(startingPlayerObject);
 
+        // A Monstrodome's echoes are all fought together: the others in its arena join the one that started it.
+        Housing.Items.Monstrodome.BeginFight(startingCreatureObject.m_globalID.Full);
+        foreach (var (echoActor, echoObject) in Housing.Items.Monstrodome.OtherEchoes(startingCreatureObject.m_globalID.Full)) {
+            if (!IsParticipant(echoActor) && GetAvailableSubCircleTeamCreature() is not null) {
+                AddParticipant(echoObject, echoActor);
+            }
+        }
+
         Logger.Debug("Duel {0} | Created. Grace period over in {1}",
             Logger.Args(Duel.m_duelID.Full, DUEL_GRACE_PERIOD_IN_SECONDS));
     }
@@ -1140,35 +1156,11 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         var sigilOrientation = Entity.ActiveGameObject.m_orientation;
         var sigilLocation = Entity.ActiveGameObject.m_location;
 
-        // The sigil rotation is stored between -pi and pi. We need it to be between 0 and 2pi.
-        var sigilRotation = sigilOrientation.Z;
-        if (sigilRotation < 0) {
-            sigilRotation = (2 * MathF.PI) + sigilRotation;
-        }
-
         for (int i = 0; i < subCircles.Count; i++) {
             var rotation = subCircles[i].m_rotation;
             var radius = subCircles[i].m_radius;
             var color = subCircles[i].m_color;
-            var rotationRadians = rotation * (MathF.PI / 180f);
-
-            // The sigil is rotated by some degree. We need to find our x and y coordinates based on this rotation.
-            var rotatedX = radius * MathF.Cos(rotationRadians - sigilRotation);
-            var rotatedY = radius * MathF.Sin(rotationRadians - sigilRotation);
-            var x = sigilLocation.X + rotatedX;
-            var y = sigilLocation.Y + rotatedY;
-            var rotatedSigilPos = new Vector3(x, y, sigilLocation.Z);
-
-            // Now we know where the sigil is located, we need to calculate the facing direction of the sub circle.
-            // Calculate the direction vector towards the center of the duel (only Z-axis in radians)
-            var duelCenter = new Vector3(sigilLocation.X - x, sigilLocation.Y - y, 0);
-            var faceTowardsYaw = MathF.Atan2(duelCenter.Y, duelCenter.X);
-            // The yaw must be between 0 and 2PI. It must also be reversed as the client rotates clockwise.
-            // The translation isn't perfect because of Gamebyro engine bullshit. We need to compensate for this.
-            faceTowardsYaw = (2 * MathF.PI) - faceTowardsYaw - YAW_ERROR_COMPENSATION;
-            if (faceTowardsYaw < 0) {
-                faceTowardsYaw += 2 * MathF.PI;
-            }
+            var (rotatedSigilPos, faceTowardsYaw) = SubCirclePlace(sigilLocation, sigilOrientation.Z, rotation, radius);
 
             // Cretae the sub circle object and add it to the array.
             var subCircle = new CombatDuelSubCircle(this, radius, rotation, color, i) {
@@ -1183,7 +1175,31 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         return subCircleObjs;
     }
 
-    private static bool IsCreatureSide(string locationType) {
+    /// <summary>
+    /// Where a sub circle of a sigil stands in the world, and the yaw that faces the sigil's center from it: the duel's
+    /// places, and the Monstrodome's echoes stand on them too (ZoneMonstrodomeSupervisor).
+    /// </summary>
+    internal static (Vector3 Position, float Yaw) SubCirclePlace(Vector3 sigilLocation, float sigilYaw, float rotation, float radius) {
+        // The sigil rotation is stored between -pi and pi. We need it to be between 0 and 2pi.
+        var sigilRotation = sigilYaw < 0 ? (2 * MathF.PI) + sigilYaw : sigilYaw;
+        var rotationRadians = rotation * (MathF.PI / 180f);
+
+        // The sigil is rotated by some degree. We need to find our x and y coordinates based on this rotation.
+        var x = sigilLocation.X + radius * MathF.Cos(rotationRadians - sigilRotation);
+        var y = sigilLocation.Y + radius * MathF.Sin(rotationRadians - sigilRotation);
+
+        // The facing direction towards the center of the duel (only Z-axis in radians). The yaw must be between 0 and
+        // 2PI. It must also be reversed as the client rotates clockwise. The translation isn't perfect because of
+        // Gamebyro engine bullshit. We need to compensate for this.
+        var faceTowardsYaw = (2 * MathF.PI) - MathF.Atan2(sigilLocation.Y - y, sigilLocation.X - x) - YAW_ERROR_COMPENSATION;
+        if (faceTowardsYaw < 0) {
+            faceTowardsYaw += 2 * MathF.PI;
+        }
+
+        return (new Vector3(x, y, sigilLocation.Z), faceTowardsYaw);
+    }
+
+    internal static bool IsCreatureSide(string locationType) {
         // The red circles of a PvP sigil are the first four, like the monster circles of a combat sigil.
         return locationType is "MonsterCircle" or "RedCircle";
     }
@@ -1280,6 +1296,33 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         Logger.Debug("Duel {DuelId} | summoned minion tid {CreatureTid} into player-team slot {Slot} (caught up next round).",
             Logger.Args(Duel.m_duelID.Full, creatureTid, slot.SlotIndex));
+    }
+
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_ACTORDISMISSSUMMON))]
+    private void ReceiveDismissSummon(COMBAT_106_PROTOCOL.MSG_ACTORDISMISSSUMMON message) {
+        // A wizard dismisses their own living minion while planning. The client names a sub-circle: the minion's or
+        // the wizard's own, either is taken.
+        var owner = SubCircles.FirstOrDefault(x => x.ParticipantActor == message.Actor);
+        var minion = owner is null || Duel.m_duelPhase != kDuelPhase.kPhase_Planning
+            ? null
+            : SubCircles.FirstOrDefault(x => x.Occupied && x.IsSummonedMinion && x.IsAlive
+                                             && x.CombatParticipant.m_minionSubCircle == owner.SlotIndex);
+        if (minion is null) {
+            Logger.Debug("Duel {0} | dismiss summon (sub-circle {1}) refused: no minion of the player's to dismiss now.",
+                Logger.Args(Duel.m_duelID.Full, message.SubCircle));
+
+            return;
+        }
+
+        Logger.Debug("Duel {0} | Slot {1} dismissed its minion in slot {2} (client named sub-circle {3}).",
+            Logger.Args(Duel.m_duelID.Full, owner.SlotIndex, minion.SlotIndex, message.SubCircle));
+        // Its move for this round goes with it, so the round can end once everyone left has moved.
+        CombatResolver.RemoveQueuedAction(minion);
+        minion.ParticipantActor?.Tell(new COMBAT_106_PROTOCOL.MSG_COMBATDEATH { Survived = true });
+        if (_awaitingCombatMoves) {
+            minion.AddedToDuel = false;
+            EndPlanningIfAllMoved();
+        }
     }
 
     private bool HasLivingMinion(CombatDuelSubCircle owner) {
@@ -1967,8 +2010,10 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         var adjectivesPerDefeatedMob = new List<List<string>>();
         var templateIdsOfDefeatedMobs = new List<ulong>();
+        var echoDuel = false;
         EnactActionOnSubCircles(circle => {
             if (circle.OccupiedTeam == CombatTeam.Monster) {
+                echoDuel |= Housing.Items.Monstrodome.IsEcho(circle.ParticipantObject.m_globalID.Full);
                 var mobTemplateId = circle.ParticipantObject.m_templateID;
                 var mobTemplate = CoreObjectFactory.GetCoreTemplate(mobTemplateId);
                 if (mobTemplate is null) {
@@ -2006,11 +2051,17 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
                 AdjectivesPerDefeatedMob = [.. adjectivesPerDefeatedMob.Select(adjectives => adjectives.ToArray())],
                 MobTemplateIds = [.. templateIdsOfDefeatedMobs],
                 AllyCharIds = [.. allyCharIds],
+                ExtractedAnimus = new(circle.ExtractedAnimus),
+                MonstrologyXp = (int) Math.Round(circle.ExtractedMonstrologyXp, MidpointRounding.AwayFromZero),
+                EchoDuel = echoDuel,
             };
             circle.ParticipantActor.Tell(victoryMsg);
         });
 
-        PostMonsterKilledEvents(adjectivesPerDefeatedMob);
+        // A Monstrodome's echoes are no kills: no quest goal or kill badge counts them.
+        if (!echoDuel) {
+            PostMonsterKilledEvents(adjectivesPerDefeatedMob);
+        }
     }
 
     private void PostMonsterKilledEvents(List<List<string>> adjectivesPerDefeatedMob) {

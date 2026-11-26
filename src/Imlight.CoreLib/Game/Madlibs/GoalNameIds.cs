@@ -1,6 +1,6 @@
 /*
  * Imlight
- * Copyright (C) 2025 Revive101
+ * Copyright (C) 2026 Revive101
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -29,12 +29,14 @@
  * Retail data sets m_goalNameID to the string hash of the goal's name. Older quests (and new ones made
  * without it) leave it at 0, and the client then shows the same goal on every page of a step with
  * several goals. Those get the hash of their name, which is what retail data holds.
+ * A quest's m_questNameID is the same for the quest: the client finds its quest arrows by it. A quest that keeps a
+ * name of its own sets m_questNameID to the hash its arrows are kept under.
  *
  * TODO:
  *
  * Created by: WonderlandWorkshop
  * Version: KALI 1.0
- * Last Updated: 11/14/2026
+ * Last Updated: 11/28/2026
  */
 
 using Imcodec.Cryptography;
@@ -46,5 +48,8 @@ internal static class GoalNameIds {
 
     internal static uint Of(GoalTemplate goal)
         => goal.m_goalNameID != 0 ? goal.m_goalNameID : StringHash.Compute(goal.m_goalName);
+
+    internal static uint Of(QuestTemplate quest)
+        => quest.m_questNameID != 0 ? quest.m_questNameID : StringHash.Compute(quest.m_questName);
 
 }
