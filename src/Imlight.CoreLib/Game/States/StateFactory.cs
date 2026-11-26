@@ -32,10 +32,11 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 3/18/2025
+ * Last Updated: 11/18/2026
  */
 
 using System.Collections.Generic;
+using System.Linq;
 using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
@@ -85,7 +86,50 @@ internal class StateFactory : RootDirectoryResourceSingleton<StateFactory>, IMem
         return null;
     }
 
-    public void DisposeStream() 
+    /// <summary>
+    /// The state an object state ends in: a state that moves on by itself (the Strange Portal's
+    /// "StrangePortalClosing", which plays its closing and becomes "StrangePortalOff") ends in its last automatic
+    /// state, any other state in itself. A state kept for a player (a dynamod) is kept as where it ends: built into
+    /// the object or sent again on every return, its start would play the closing again, or hold the object there.
+    /// </summary>
+    /// <param name="stateName">The state.</param>
+    /// <param name="setName">The object's state set, or null to look in every set: when sets that have the state
+    /// disagree on where it ends, the state is kept as it is.</param>
+    internal static string SettledState(string stateName, string setName = null) {
+        if (string.IsNullOrEmpty(stateName)) {
+            return stateName;
+        }
+
+        IEnumerable<ObjStateSet> sets = setName is not null && GetStateSet(setName) is { } named
+            ? [named]
+            : s_objectStateSets.Values;
+        var ends = new HashSet<string>();
+        foreach (var category in sets.SelectMany(set => set.m_categories ?? [])) {
+            if (category?.m_states?.Any(state => state.m_stateName == stateName) == true) {
+                ends.Add(EndOf(category, stateName));
+            }
+        }
+
+        return ends.Count == 1 ? ends.First() : stateName;
+    }
+
+    private static string EndOf(ObjStateCategory category, string stateName) {
+        var seen = new HashSet<string>();
+        while (seen.Add(stateName)) {
+            var state = category.m_states.FirstOrDefault(s => s.m_stateName == stateName);
+            string next = state?.m_autoState;
+            if (state is null || !state.m_autoTransition || string.IsNullOrEmpty(next)
+                || !category.m_states.Any(s => s.m_stateName == next)) {
+                break;
+            }
+
+            stateName = next;
+        }
+
+        return stateName;
+    }
+
+    public void DisposeStream()
         => s_objectStateSets.Clear();
     
 }

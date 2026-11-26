@@ -1284,6 +1284,20 @@ public class ZONE_102_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
+    /// Broadcast to a zone's sigils by a player's quest service when the player's quests change (one is
+    /// accepted, completed or removed), so objects that depend on them (a sigil's glow) are checked again.
+    /// </summary>
+    public sealed class MSG_PLAYERQUESTSCHANGED : IServerMessage {
+
+        public byte MessageOrder { get; } = 107;
+        public byte ServiceID { get; } = 102;
+
+        public IActorRef PlayerActor;
+        public Wizard Wizard;
+
+    }
+
+    /// <summary>
     /// Sent to a <see cref="Zone"/> by a session that enters it, asking for the dungeon quest progress of the instance.
     /// </summary>
     public sealed class MSG_QUERYINSTANCEQUESTS : IServerMessage {

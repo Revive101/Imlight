@@ -76,6 +76,7 @@ public sealed class ZonePath : ZoneEntity {
 
     private readonly PathObjectTemplate _template;
     private readonly List<NodeObject> _nodes;
+    private readonly HashSet<int> _uniqueStartsUsed = [];
     private readonly List<SpawnObject> _creatures;
     // SpawnObject is a record with value equality and m_active changes at runtime, so these are keyed by reference.
     private readonly Dictionary<SpawnObject, byte> _creatureCount = new(ReferenceEqualityComparer.Instance);
@@ -395,19 +396,28 @@ public sealed class ZonePath : ZoneEntity {
     private NodeObject GetRelevantNode(SpawnObjectInfo spawnInfo) {
         switch (spawnInfo.m_kStartNodeType) {
             case StartNodeType.SNT_RANDOM:
-                var rng = new Random();
-                var rngIndex = rng.Next(0, _nodes.Count);
-                return _nodes.ElementAt(rngIndex);
+                return _nodes[Random.Shared.Next(_nodes.Count)];
             case StartNodeType.SNT_RANDOM_UNIQUE:
-                var rng2 = new Random();
-                var rngIndex2 = rng2.Next(0, _nodes.Count);
-                return _nodes.ElementAt(rngIndex2);
+                // A node no creature of this path started at yet, until every node has had one.
+                if (_uniqueStartsUsed.Count >= _nodes.Count) {
+                    _uniqueStartsUsed.Clear();
+                }
+
+                var free = Enumerable.Range(0, _nodes.Count).Where(i => !_uniqueStartsUsed.Contains(i)).ToList();
+                var pick = free[Random.Shared.Next(free.Count)];
+                _uniqueStartsUsed.Add(pick);
+
+                return _nodes[pick];
             case StartNodeType.SNT_FIRST:
                 return _nodes.First();
             case StartNodeType.SNT_LAST:
                 return _nodes.Last();
             case StartNodeType.SNT_SPECIFIC:
-                return _nodes.FirstOrDefault();
+                // The spawner names its own start node (Pegasus Place's three flying Pegasus share one path, each
+                // starting at another node): by the node's ID, else by its place in the path's list.
+                var startNode = spawnInfo.m_startNode;
+                return _nodes.FirstOrDefault(n => (uint) n.m_id.Full == startNode)
+                    ?? (startNode < _nodes.Count ? _nodes[(int) startNode] : _nodes.FirstOrDefault());
             default:
                 throw new ArgumentOutOfRangeException(nameof(spawnInfo.m_kStartNodeType),
                     spawnInfo.m_kStartNodeType,

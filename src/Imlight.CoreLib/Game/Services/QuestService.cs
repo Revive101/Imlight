@@ -678,8 +678,45 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
+        // Zone objects the quest changed for the character (a gate it opened) go back as well.
+        var undone = 0;
+        foreach (var tag in QuestDynaModTags(GetQuestTemplate(registryName))) {
+            if (wizard.DynamodSet?.Dynamods?.Any(d => tag.Equals(d.ClientTag, StringComparison.OrdinalIgnoreCase)) != true) {
+                continue;
+            }
+
+            SessionActor.ActorRef.Tell(new CHARACTER_103_PROTOCOL.MSG_REMOVEDYNAMOD {
+                DynaMod = new ResRemoveDynaMod { m_dynaModClientTag = tag },
+                ContextActor = SessionActor.ActorRef,
+            });
+            undone++;
+        }
+
+        NotifyQuestsChanged(wizard);
         CommandReply($"Removed quest '{registryName}' ({(wasActive ? "was active" : "was not active")}, "
-            + $"{cleared} registry entries cleared). It can be offered again.");
+            + $"{cleared} registry entries cleared"
+            + (undone > 0 ? $", {undone} zone object changes undone, seen on entering their zone again" : "")
+            + "). It can be offered again.");
+    }
+
+    private static IEnumerable<string> QuestDynaModTags(QuestTemplate qTemplate) {
+        if (qTemplate is null) {
+            return [];
+        }
+
+        var lists = new List<ResultList> { qTemplate.m_startResults, qTemplate.m_endResults };
+        foreach (var goal in qTemplate.m_goals ?? []) {
+            lists.Add(goal.m_activateResults);
+            lists.Add(goal.m_completeResults);
+        }
+
+        return lists
+            .Where(list => list?.m_results is not null)
+            .SelectMany(list => list.m_results)
+            .OfType<ResAddDynaMod>()
+            .Select(mod => (string) mod.m_dynaModClientTag)
+            .Where(tag => !string.IsNullOrEmpty(tag))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
     private void CommandGrantQuest(Wizard wizard, string questName, bool force) {
@@ -729,7 +766,19 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
 
         SendQuestStartingMessage(quest, questInstance);
+        NotifyQuestsChanged(wizard);
     }
+
+    /// <summary>
+    /// Tells the zone's sigils that the player's quests changed, so a sigil a quest opens lights up for
+    /// them at once (without leaving the zone).
+    /// </summary>
+    private void NotifyQuestsChanged(Wizard wizard)
+        => SessionActor.ActorRef.Tell(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+            Messages = [new ZONE_102_PROTOCOL.MSG_PLAYERQUESTSCHANGED { PlayerActor = SessionActor.ActorRef, Wizard = wizard }],
+            Sender = SessionActor.ActorRef,
+            Targets = ZoneBroadcastTarget.Sigils,
+        }, Self);
 
     [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_COMBATWIN))]
     private void ReceiveCombatVictory(COMBAT_106_PROTOCOL.MSG_COMBATWIN message) {
@@ -1081,6 +1130,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
 
         TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Recheck });
+        NotifyQuestsChanged(wizard);
 
         if (IsVisibleToClient(questInstance.QuestName)) {
             SendCompleteQuest(questInstance.ID);
@@ -1701,6 +1751,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             }
 
             SendQuestStartingMessage(template, questInstance);
+            NotifyQuestsChanged(wizard);
 
             Logger.Debug("Granted dungeon quest '{Quest}' to character {CharId} in '{Zone}'.",
                 Logger.Args(template.m_questName, wizard.CharId, wizard.Zone));
@@ -1738,6 +1789,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return false;
         }
 
+        NotifyQuestsChanged(wizard);
         if (!IsVisibleToClient(questName)) {
             return true;
         }

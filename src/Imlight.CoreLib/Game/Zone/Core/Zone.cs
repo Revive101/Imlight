@@ -78,6 +78,14 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     public bool IsInstance { get; }
 
     /// <summary>
+    /// The requirements of the entrance trigger behind each trigger-spawned gauntlet door of this zone
+    /// instance, by the door's zone tag (e.g. "PA_ArenaDoor01"). A door looks open to a player who meets
+    /// them (see QuestGateDoorComponent). Filled by the trigger supervisor when the zone loads.
+    /// </summary>
+    internal System.Collections.Concurrent.ConcurrentDictionary<string, RequirementList> GateRequirements { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// The zone path, formatted as it would be in the access pass.
     /// </summary>
     public string ZonePath { get; init; }
@@ -124,6 +132,8 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     private readonly HashSet<GID> _criticalObjectIds = [];
     private bool _isLoading;
     private readonly HashSet<IActorRef> _players = [];
+    // The zones this one's teleports lead to, which each player coming in has the client download.
+    private GAME_5_PROTOCOL.MSG_DOWNLOADPACKAGE _adjacentZonesDownload;
     private const string IDLE_EXPIRE_TIMER = "instance-idle-expire";
     private const int DEFAULT_INSTANCE_IDLE_MINUTES = 10;
     private const int PUBLIC_ZONE_IDLE_MINUTES = 10; // todo: tune
@@ -231,6 +241,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _activitySinceIdleRequest = true;
         Timers.Cancel(IDLE_EXPIRE_TIMER);
         InformZoneSupervisors(message.PlayerActor, message);
+        if (_adjacentZonesDownload is not null) {
+            message.PlayerActor.Tell(_adjacentZonesDownload);
+        }
         RestoreRememberedSpawns(message.Wizard);
         
         // Send response to confirm player was added
@@ -305,7 +318,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
             if (moves.Length > 0) {
                 DispatchBroadcast(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
                     Messages = moves,
+                    // Triggers: the objects they spawn (arena doors) follow players too; see ZoneTriggerSupervisor.
                     Targets = ZoneBroadcastTarget.Objects
+                            | ZoneBroadcastTarget.Triggers
                             | ZoneBroadcastTarget.Volumes
                             | ZoneBroadcastTarget.Sigils
                             | ZoneBroadcastTarget.Statues
@@ -339,6 +354,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
 
         _zoneLoadTimer.Restart();
         ZoneData = message.ZoneData;
+        PrepareAdjacentZonesDownload(message.TriggerData);
 
         // Inform each supervisor of the loaded zone data. They are expected to give a reply
         // to inform the zone that they have loaded their data.
@@ -347,6 +363,29 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
             _supervisorLoadResults[supervisor] = false;
             supervisor.Tell(message);
         }
+    }
+
+    // The client refuses a transfer into a zone it has not downloaded ("that area is not quite ready for you"), so a
+    // player coming in has it download the zones this one leads to: its triggers' and doors' teleports (SpiralDB's
+    // ZoneTransfer data) and the teleports in the client's own triggers. A client that has them, or patches nothing,
+    // does nothing.
+    private void PrepareAdjacentZonesDownload(WizZoneTriggers clientTriggers) {
+        // A teleport may name no zone (some client triggers' do not): it is skipped.
+        var stored = WizardData.Collections.ZoneDataCollection.GetZoneData(ZonePath)?.Teleports?
+            .Select(teleport => teleport?.Teleport?.m_destinationZone?.ToString()) ?? [];
+        var own = clientTriggers?.m_triggers?
+            .SelectMany(trigger => trigger?.m_results?.m_results?.OfType<ResTeleport>() ?? [])
+            .Select(teleport => teleport.m_destinationZone?.ToString()) ?? [];
+        var zones = stored.Concat(own)
+            .Where(zone => !string.IsNullOrEmpty(zone) && !string.Equals(zone, ZonePath, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (zones.Count == 0 || !Results.Handlers.ResDownloadPackageHandler.TryBuildMessage(zones, out _adjacentZonesDownload)) {
+            return;
+        }
+
+        Logger.Debug("Zone {ZoneName} has players download the {Count} zones it leads to: {Zones}.",
+            Logger.Args(ZoneName, zones.Count, string.Join(", ", zones)));
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONESUPERVISORLOADRESULTS))]

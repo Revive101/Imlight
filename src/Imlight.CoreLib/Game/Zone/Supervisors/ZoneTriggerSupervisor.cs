@@ -59,6 +59,11 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
 
     private const string START_ZONE_EVENT = "StartZone";
 
+    /// <summary>
+    /// DynaTrigger_GauntletDoor: the gate trigger-spawned in front of gauntlet and arena rooms.
+    /// </summary>
+    private const uint GAUNTLET_DOOR_TEMPLATE_ID = 4173;
+
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONELOADRESULTS))]
     public override void ReceiveZoneLoadResults(ZONE_102_PROTOCOL.MSG_ZONELOADRESULTS message) {
         // Triggers are stored in the client data, except for zone transfers.
@@ -85,6 +90,8 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
             _orderedTriggers.Add((trigger, triggerActor));
         }
 
+        MapGateRequirements();
+
         // Triggers that start enabled bring their own objects with them.
         _triggerObjects.Clear();
         foreach (var (trigger, _) in _orderedTriggers) {
@@ -102,6 +109,25 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
         foreach (var name in _triggerObjects.Where(x => x.Value.Actor.Equals(entityActor)).Select(x => x.Key).ToList()) {
             _triggerObjects.Remove(name);
         }
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONEBROADCAST))]
+    public override void ReceiveZoneBroadcast(ZONE_102_PROTOCOL.MSG_ZONEBROADCAST message) {
+        // Player moves matter only to the objects triggers spawned (an arena door checks who may pass),
+        // not to the triggers themselves.
+        if (message.Messages is not null
+            && message.Messages.Any()
+            && message.Messages.All(m => m is ZONE_102_PROTOCOL.MSG_PLAYERMOVE)) {
+            foreach (var owned in _triggerObjects.Values) {
+                foreach (var move in message.Messages) {
+                    owned.Actor.Forward(move);
+                }
+            }
+
+            return;
+        }
+
+        base.ReceiveZoneBroadcast(message);
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_POSTEVENT))]
@@ -279,6 +305,59 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
         }
     }
 
+    private void MapGateRequirements() {
+        // A gauntlet door spawned by a trigger ("PA_ArenaDoor01") stands in front of the volume whose
+        // entrance trigger takes players through ("Enter_ Volume_Areana_01"): the same number. The door
+        // looks open to the players that trigger lets through, so it shares that trigger's requirements.
+        Zone.GateRequirements.Clear();
+        var entrances = _orderedTriggers
+            .Select(x => x.Trigger)
+            // A requirement Imcodec cannot decode is skipped when evaluated, as the entrance itself does.
+            .Where(t => t is not null
+                        && HasTeleportResult(t)
+                        && t.m_requirements?.m_requirements is { Count: > 0 })
+            .ToList();
+
+        foreach (var (trigger, _) in _orderedTriggers) {
+            var info = trigger?.m_triggerObjInfo;
+            if (info is null || info.m_templateID != GAUNTLET_DOOR_TEMPLATE_ID) {
+                continue;
+            }
+
+            var doorTag = (string) info.m_zoneTag;
+            var number = TrailingNumber(doorTag);
+            if (number is null) {
+                continue;
+            }
+
+            var entrance = entrances.FirstOrDefault(t => t.m_fireEvents?.Any(e => {
+                var eventName = (string) e;
+                return eventName.StartsWith("Enter_", StringComparison.Ordinal) && TrailingNumber(eventName) == number;
+            }) == true);
+            if (entrance is not null) {
+                Zone.GateRequirements[doorTag] = entrance.m_requirements;
+            }
+        }
+    }
+
+    private static string TrailingNumber(string text) {
+        if (string.IsNullOrEmpty(text)) {
+            return null;
+        }
+
+        var end = text.Length;
+        while (end > 0 && char.IsWhiteSpace(text[end - 1])) {
+            end--;
+        }
+
+        var start = end;
+        while (start > 0 && char.IsDigit(text[start - 1])) {
+            start--;
+        }
+
+        return start == end ? null : text[start..end].TrimStart('0');
+    }
+
     private void SpawnTriggerObject(Trigger trigger) {
         // The object is a DYNAMIC_SERVER one, so the client only has it once MSG_NEWOBJECT arrives.
         var info = trigger.m_triggerObjInfo;
@@ -367,7 +446,8 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
         => trigger.m_results?.m_results?.Any(result => result is ResTeleport) == true;
 
     private static Trigger PickTeleportTrigger(List<(Trigger Trigger, IActorRef Actor)> passing, ZONE_102_PROTOCOL.MSG_POSTEVENT message) {
-        // ReqHasQuest also passes for a completed quest: prefer the trigger naming a currently active quest, else the last passing one.
+        // ReqHasQuest also passes for a completed quest: prefer the trigger naming a currently active quest (through
+        // ReqHasQuest or ReqHasGoal), else the last passing one.
         var teleports = passing.Where(x => HasTeleportResult(x.Trigger)).Select(x => x.Trigger).ToList();
         if (teleports.Count <= 1) {
             return teleports.FirstOrDefault();
@@ -399,6 +479,11 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
             }
             else if (requirement is ReqHasQuest hasQuest && !hasQuest.m_applyNOT && !string.IsNullOrEmpty(hasQuest.m_questName)) {
                 yield return hasQuest.m_questName;
+            }
+            // A door kept for a quest's goals names the quest through them: the hub's Earth School door goes to the
+            // classroom variant while a goal of Step Into My Parlor is incomplete, and must beat the default door.
+            else if (requirement is ReqHasGoal hasGoal && !hasGoal.m_applyNOT && !string.IsNullOrEmpty(hasGoal.m_questName)) {
+                yield return hasGoal.m_questName;
             }
         }
     }

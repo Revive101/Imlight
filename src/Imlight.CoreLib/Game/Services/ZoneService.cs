@@ -53,6 +53,7 @@ using Imlight.CoreLib.Game.Housing;
 using Imlight.CoreLib.Game.Sigils;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.World;
+using Imlight.CoreLib.Game.Zone.Components;
 using Imlight.CoreLib.Shared.Character;
 using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
@@ -620,6 +621,14 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
             };
 
             ZoneBroadcast(wizBangMsg, false);
+
+            return;
+        }
+
+        // Only worlds the wizard can see in the Spiral Door.
+        if (!WorldTeleportDoorComponent.WorldsFor(GetActiveWizard()).Contains(message.World)) {
+            Logger.Warning("Character {CharId} tried to teleport to world {World}, which they have not unlocked.",
+                Logger.Args(GetActiveWizard().CharId, message.World));
 
             return;
         }
