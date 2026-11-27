@@ -437,17 +437,28 @@ public static class WizardItemCollection {
     /// <param name="itemGid">The Monstrodome item's global id.</param>
     /// <param name="mobList">The creature templates in the arena.</param>
     /// <returns>True if the item was found and saved, false otherwise.</returns>
-    public static bool SaveMonsterArena(ulong charId, ulong itemGid, List<uint> mobList) {
+    public static bool SaveMonsterArena(ulong charId, ulong itemGid, List<uint> mobList)
+        => UpdateInactiveBehavior<MonsterArenaBehavior>(charId, itemGid, arena => arena.m_mobList = [.. mobList]);
+
+    /// <summary>
+    /// Saves the seeds in a gardening shed onto its stored item.
+    /// </summary>
+    /// <returns><c>false</c> when the item is not a shed of the character's.</returns>
+    public static bool SaveGardeningShed(ulong charId, ulong itemGid, List<uint> seeds)
+        => UpdateInactiveBehavior<GardeningShedBehavior>(charId, itemGid, shed => shed.m_seedList = [.. seeds]);
+
+    // Changes a behavior kept on a stored item (a Monstrodome's creatures, a shed's seeds) and saves it.
+    private static bool UpdateInactiveBehavior<T>(ulong charId, ulong itemGid, Action<T> change) where T : class {
         using var session = s_store.OpenSession();
         var associatedItem = session.Query<WizClientObjectItem>(collectionName: CollectionName)
             .Customize(query => query.WaitForNonStaleResults())
             .FirstOrDefault(x => x.m_globalID == itemGid && x.m_characterId == charId);
-        var arena = associatedItem?.m_inactiveBehaviors?.OfType<MonsterArenaBehavior>().FirstOrDefault();
-        if (arena is null) {
+        var behavior = associatedItem?.m_inactiveBehaviors?.OfType<T>().FirstOrDefault();
+        if (behavior is null) {
             return false;
         }
 
-        arena.m_mobList = [.. mobList];
+        change(behavior);
         session.SaveChanges();
 
         return true;

@@ -32,6 +32,7 @@ using Raven.Client.Exceptions;
 using Raven.Client.Documents.Linq;
 using Raven.Client.Documents.Session;
 using Imlight.CoreLib.Shared.Behaviors;
+using Imlight.CoreLib.Game.Pet;
 
 namespace Imlight.CoreLib.WizardData.Collections;
 
@@ -720,6 +721,14 @@ public static class WizardCollection {
             .Where(i => wizard.InventoryBehavior.InventoryItemIds
             .Contains(i.m_globalID))
         ];
+
+        // A pet made without all of its template's behaviors leaves the client unable to read the character.
+        foreach (var item in items) {
+            if (PetFactory.CompleteBehaviors(item)) {
+                Logger.Information("Pet item {ItemId} (template {TemplateId}) of character {CharId} was completed with its template's behaviors.",
+                    Logger.Args(item.m_globalID, item.m_templateID, wizard.CharId));
+            }
+        }
 
         // The bank items are stored the same way, with their ids in the StorageBehavior.
         wizard.StorageBehavior ??= new ServerWizStorageBehavior();

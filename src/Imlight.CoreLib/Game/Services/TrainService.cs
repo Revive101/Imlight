@@ -33,7 +33,7 @@
  *
  * Created by: Joji
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/26/2026
  */
 
 using Akka.Actor;
@@ -68,6 +68,7 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
             var wizardName = GetActiveWizard().PlayerNameBehavior.GetWizardName();
             Logger.Warning("{Wizard} asked to train with NPC {MobileId}, which is not in the zone.",
                 Logger.Args(wizardName, message.MobileID));
+            SendTrainingRefused(0);
 
             return;
         }
@@ -76,6 +77,7 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         var trainerComponent = response.ZoneObject.GetComponentOfType<InteractTrainerComponent>();
         if (trainerComponent is null) {
             Logger.Warning("NPC {Npc} is not a trainer.", Logger.Args(response.ZoneObject.ActiveGameObject.m_debugName));
+            SendTrainingRefused(0);
 
             return;
         }
@@ -88,6 +90,7 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         if (message.TrainingIndex < 0 || message.TrainingIndex >= trainerComponent.SpellInventory.Count) {
             Logger.Warning("{Wizard} tried to train spell {Index} from a list that is shorter.",
                 Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), message.TrainingIndex));
+            SendTrainingRefused(0);
 
             return;
         }
@@ -115,6 +118,7 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         if (wizard.MagicSchoolBehavior.TrainingPoints < spellCost) {
             Logger.Warning("{Wizard} tried to train spell {SpellId} without enough training points.",
                 Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), spellEntry.TemplateID));
+            SendTrainingRefused(spellEntry.TemplateID);
 
             return;
         }
@@ -124,6 +128,7 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
         if (!spellLearnedSuccess) {
             Logger.Error("{Wizard} could not learn spell {SpellId} from a trainer.",
                 Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), spellEntry.TemplateID));
+            SendTrainingRefused(spellEntry.TemplateID);
 
             return;
         }
@@ -150,12 +155,17 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
     }
 
     /// <summary>
-    /// A spell trained for gold (a cantrip, an Extract spell) costs its template's m_baseCost, not training points, and
-    /// needs the rank its entry's Level gives (the training window's "Lvl" column).
+    /// A spell trained for gold (a cantrip, an Extract spell, a garden spell) costs its template's m_baseCost, not
+    /// training points, and needs the rank its entry's Level gives (the training window's "Lvl" column) and the spell its
+    /// entry requires.
     /// </summary>
     private void TrainForGold(Wizard wizard, NPCSpellEntry spellEntry, SpellTemplate spell) {
-        if (!SpellTeacher.MeetsGoldTerms(wizard, spellEntry.Level, spell)
+        Logger.Information("{Wizard} trains {Spell} for {Gold} gold.",
+            Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), spell.m_name.ToString(), spell.m_baseCost));
+        if (!SpellTeacher.MeetsGoldTerms(wizard, spellEntry, spell)
             || SpellTeacher.TryTeach(SessionActor.ActorRef, wizard, (uint) spellEntry.TemplateID) != SpellTeachResult.Learned) {
+            Logger.Information("{Wizard} could not train {Spell}: rank, gold or required spell short, or already known.",
+                Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), spell.m_name.ToString()));
             SendTrainingRefused(spellEntry.TemplateID);
 
             return;
@@ -163,10 +173,11 @@ internal class TrainService(SessionActor sessionActor) : MessageService(sessionA
 
         LootGranter.UpdateWizardGold(SessionActor.ActorRef, wizard, -spell.m_baseCost);
 
-        // The client's completion, as for other spells: its "New Spell" window.
+        // The client's completion, as for other spells: its "New Spell" window. A garden spell's says "You've learned a
+        // new Gardening Spell!", the text the gardening vendors' training entries carry.
         SendToSocket(new WIZARD_12_PROTOCOL.MSG_SPELLTRAINCOMPLETE {
             SpellID = spellEntry.TemplateID,
-            DisplayText = "WizTraining_00000040",
+            DisplayText = spell is GardenSpellTemplate ? "WizTraining_00000177" : "WizTraining_00000040",
             Success = 1,
         });
     }

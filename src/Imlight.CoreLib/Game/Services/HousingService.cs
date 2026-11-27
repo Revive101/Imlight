@@ -43,7 +43,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 11/25/2026
+ * Last Updated: 11/27/2026
  */
 
 using System;
@@ -55,6 +55,7 @@ using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Gardening;
 using Imlight.CoreLib.Game.Housing.Access;
 using Imlight.CoreLib.Game.Housing.Attics;
 using Imlight.CoreLib.Game.Housing.Houses;
@@ -73,6 +74,11 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
 
     private const string OBJECT_PROMPT_TIMER = "house-object-prompt";
     private static readonly TimeSpan OBJECT_PROMPT_INTERVAL = TimeSpan.FromSeconds(0.5);
+    private const string GARDEN_GROWTH_TIMER = "garden-growth";
+    private static readonly TimeSpan GARDEN_GROWTH_INTERVAL = TimeSpan.FromSeconds(10);
+    private const string GARDEN_REGROW_TIMER = "garden-regrow";
+    private static readonly TimeSpan GARDEN_FADE_DELAY = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan GARDEN_LOAD_DELAY = TimeSpan.FromSeconds(3);
     private const float OBJECT_PROMPT_RADIUS = 200f;
     // A house object's global id: (the zone's server proc id << 48) | (9 << 40) | its entry's id, as the client builds it
     // (HousingGids; the proc id is the DynamicServerProcID of MSG_LOGINCOMPLETE).
@@ -87,6 +93,8 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
     private const uint STATUS_DECORATE = 4;
 
     private HouseState _house;
+    private readonly List<WIZARDHOUSING_50_PROTOCOL.MSG_PATCHGARDENING> _pendingGardenAdds = [];
+    private readonly List<WIZARDHOUSING_50_PROTOCOL.MSG_PATCHGARDENING> _pendingGardenFlags = [];
     private readonly AtticViewer _atticViewer = new();
 
     protected static Props Props(SessionActor parentActor)
@@ -117,12 +125,19 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         _house = house;
         _promptedObjects.Clear();
         Timers.StartPeriodicTimer(OBJECT_PROMPT_TIMER, new CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTPROMPTTICK(), OBJECT_PROMPT_INTERVAL);
+        Timers.StartPeriodicTimer(GARDEN_GROWTH_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK(), GARDEN_GROWTH_INTERVAL);
+
+        // The plants grow while nobody is in the house, but their needs come only while it is loaded: the garden is brought up
+        // to now, its overdue needs rolled again, before the client is told its revision.
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        house.ChangeGarden(plot => GardenGrowth.Grow(plot, now, loaded: false), now);
 
         // The client compares this with its cached copy and asks for the blob only when they differ.
         var request = new BlobRequest {
             m_type = HousingBlobs.BLOB_TYPE,
             m_associatedGID = house.LotGid,
-            m_blobRequestObjectList = [.. HousingItems.LiveSubTypes.Select(subType => BlobRequestOf(house.Snapshot(subType)))],
+            m_blobRequestObjectList = [.. HousingItems.LiveSubTypes.Select(subType => BlobRequestOf(house.Snapshot(subType))),
+                                       GardenBlob.RequestOf(house.Garden())],
         };
         SendToSocket(new WIZARDHOUSING_50_PROTOCOL.MSG_REQUEST_BLOBS { Data = HousingBlobs.Serialize(request) });
     }
@@ -159,7 +174,11 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         }
 
         foreach (var subType in subTypes) {
-            SendBlob(house, subType);
+            if (subType == GardenBlob.SUB_TYPE) {
+                SendGardenBlob(house);
+            } else {
+                SendBlob(house, subType);
+            }
         }
 
         if (house.OwnerCharId != wizard.CharId && house.IsDecorator(wizard.CharId)) {
@@ -852,7 +871,65 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         HouseRegistry.Release(_house);
         _house = null;
         Timers.Cancel(OBJECT_PROMPT_TIMER);
+        Timers.Cancel(GARDEN_GROWTH_TIMER);
+        Timers.Cancel(GARDEN_REGROW_TIMER);
+        _pendingGardenAdds.Clear();
+        _pendingGardenFlags.Clear();
         _promptedObjects.Clear();
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK))]
+    private void ReceiveGardenGrowthTick(CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK _) {
+        // Every player in the house ticks; the first to find a stage ended grows it, and everyone sees the patches. The
+        // old stages go now and the new ones come once they have faded (the client fades a removed plant for 3 seconds,
+        // and a plant added meanwhile takes its slot and fades with it).
+        var house = _house;
+        if (house is null || _pendingGardenAdds.Count > 0 || _pendingGardenFlags.Count > 0) {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var patches = house.ChangeGarden(plot => GardenGrowth.Grow(plot, now, loaded: true), now,
+            (long) (GARDEN_FADE_DELAY + GARDEN_LOAD_DELAY).TotalSeconds + 1);
+        SendGardenPatches(patches);
+    }
+
+    /// <summary>
+    /// Sends a garden change to everyone in the house: the patches due now, and the rest once the plants removed have faded.
+    /// </summary>
+    private void SendGardenPatches(GardenBlob.GardenPatches patches) {
+        if (patches.Resend && _house is { } house) {
+            // A pest came or went, or a shield ran out: everyone in the house loads the garden again.
+            ZoneBroadcast(GardenBlob.MessageFor(house.LotGid, house.Garden()), isSelfless: false, ZoneBroadcastTarget.Players);
+
+            return;
+        }
+
+        foreach (var patch in patches.Now) {
+            Logger.Debug("Garden patch {Command} at ({X}, {Y}): {Value}, revision {Revision}.",
+                Logger.Args(patch.Command, patch.PositionX, patch.PositionY, patch.TemplateID, patch.VersionNumber));
+            ZoneBroadcast(patch, isSelfless: false, ZoneBroadcastTarget.Players);
+        }
+
+        if (patches.AfterFade.Count > 0 || patches.AfterLoad.Count > 0) {
+            _pendingGardenAdds.AddRange(patches.AfterFade);
+            _pendingGardenFlags.AddRange(patches.AfterLoad);
+            Timers.StartSingleTimer(GARDEN_REGROW_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK(), GARDEN_FADE_DELAY);
+        }
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK))]
+    private void ReceiveGardenRegrowTick(CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK _) {
+        // First the plants added once the old ones have faded, then (a tick later) their flags once their models have loaded.
+        var due = _pendingGardenAdds.Count > 0 ? _pendingGardenAdds : _pendingGardenFlags;
+        foreach (var patch in due) {
+            ZoneBroadcast(patch, isSelfless: false, ZoneBroadcastTarget.Players);
+        }
+
+        due.Clear();
+        if (_pendingGardenFlags.Count > 0) {
+            Timers.StartSingleTimer(GARDEN_REGROW_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK(), GARDEN_LOAD_DELAY);
+        }
     }
 
     [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTPROMPTTICK))]
@@ -970,6 +1047,14 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         }
     }
 
+    private void SendGardenBlob(HouseState house) {
+        try {
+            SendToSocket(GardenBlob.MessageFor(house.LotGid, house.Garden()));
+        } catch (InvalidOperationException exception) {
+            Logger.Error("Could not build the garden blob of lot {LotGid}: {Reason}", Logger.Args(house.LotGid, exception.Message));
+        }
+    }
+
     private static bool SaveWithReturnedTexture(House document, Wizard wizard, uint replacedTemplateId, ulong consumedItemId, out WizClientObjectItem returned) {
         returned = null;
         if (replacedTemplateId != 0) {
@@ -1010,7 +1095,7 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         return [.. (request.m_blobRequestObjectList ?? [])
             .Where(entry => entry is not null && entry.m_packageNumber == 0)
             .Select(entry => (string) entry.m_subType)
-            .Where(subType => HousingItems.LiveSubTypes.Contains(subType))
+            .Where(subType => HousingItems.LiveSubTypes.Contains(subType) || subType == GardenBlob.SUB_TYPE)
             .Distinct()];
     }
 

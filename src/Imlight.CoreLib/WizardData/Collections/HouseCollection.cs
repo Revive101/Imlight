@@ -36,7 +36,7 @@
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/15/2026
+ * Last Updated: 11/26/2026
  */
 
 using System;
@@ -229,6 +229,7 @@ public static class HouseCollection {
         to.NextItemId = from.NextItemId;
         to.Items = [.. from.Items];
         to.Decorators = [.. from.Decorators];
+        to.Garden = [.. from.Garden ?? []];
     }
 
 }

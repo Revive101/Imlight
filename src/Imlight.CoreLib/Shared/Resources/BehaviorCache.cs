@@ -172,9 +172,9 @@ public static class BehaviorCache {
         _ => null,
     };
 
-    // Behaviors the client instantiates as a plain BehaviorInstance, having no class of their own (no RTTI in
-    // WizardGraphicalClient r814545): InteractableBehavior (the Monstrodome's).
-    private static readonly HashSet<uint> s_classlessBehaviors = [0x71CFC0F9];
+    // Behaviors the client instantiates as a plain BehaviorInstance, having no class of their own: InteractableBehavior
+    // (the Monstrodome's), WizardSelectBehavior (the gardening shed's).
+    private static readonly HashSet<uint> s_classlessBehaviors = [0x71CFC0F9, 0x73711593];
 
     /// <summary>
     /// True for a behavior the client keeps as a plain BehaviorInstance.

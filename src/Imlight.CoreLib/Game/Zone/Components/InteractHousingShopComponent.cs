@@ -35,7 +35,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System.Collections.Generic;
@@ -69,6 +69,7 @@ internal sealed class InteractHousingShopComponent(ZoneEntity entity) : ZoneEnti
 
     private const int FURNITURE_SHOP_WINDOW_KIND = 1;
     private const float SHOP_SELL_MODIFIER = 0.05f;
+    private const string HOUSING_OPTION_ICON = "GUI/QuestPage/Art_Quest_Furniture.dds";
 
     private List<GID> _inventory = [];
     private string _shopTitle = "";
@@ -107,7 +108,9 @@ internal sealed class InteractHousingShopComponent(ZoneEntity entity) : ZoneEnti
         => [
             new HousingShopOption {
                 m_displayKey = DisplayKey,
-                m_iconKey = NpcIcon,
+                // The option's icon in an NPC's menu: a bed on blue. The client's named icons ("Shopping",
+                // "Training") have none, so the art is named directly (the quest page's furniture art).
+                m_iconKey = HOUSING_OPTION_ICON,
                 m_serviceName = ServiceName,
             }
         ];

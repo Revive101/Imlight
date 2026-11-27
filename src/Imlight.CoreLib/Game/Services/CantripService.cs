@@ -51,6 +51,7 @@ using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.CoreLib.Game.Cantrips;
+using Imlight.CoreLib.Game.Energy;
 using Imlight.CoreLib.Shared.Character;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
@@ -65,7 +66,7 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
     private readonly TimeSpan _cantripCastTimeSpan = TimeSpan.FromSeconds(CANTRIP_CAST_TIME);
 
     // How long the player's cantrip animations play: the duration of their NiSequenceData (frequency 1, played once),
-    // in _Shared-WorldData.wad Character/Players/Animations/<name>.kf. A cast's quest event waits for them.
+    // in the client's player animations. A cast's quest event waits for them.
     private const double CAST_SECONDS = 4.367;   // P_B_Cantrip_Cast_01: every cantrip cast plays it first (the client
                                                  // names only this cast animation, with FX_P_B_Cantrip_Casting_01)
 
@@ -254,7 +255,7 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
         CantripsSpellTemplate cantrip = CantripFactory.CreateCantripTemplateFromId(spellTemplateID);
 
         // The template is shared by every player: a cast out of energy reports none used, without changing it.
-        bool hasEnergy = UseEnergy(wizard, cantrip.m_energyCost);
+        bool hasEnergy = PlayerEnergy.TrySpend(SessionActor.ActorRef, wizard, cantrip.m_energyCost);
         var cantripResponse = new CANTRIPSMESSAGES_57_PROTOCOL.MSG_CANTRIPSRESPONSE {
             EnergyUsed = hasEnergy ? (uint) cantrip.m_energyCost : 0,
             CooldownSeconds = (uint) cantrip.m_cooldownSeconds,
@@ -312,31 +313,6 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
             Level = wizard.GameStats.m_cantripLevel,
         });
 
-    private bool UseEnergy(Wizard wizard, int energyCost) {
-        var newEnergy = wizard.PetOwnerBehavior.Energy - energyCost;
-        if (newEnergy < 0) {
-            return false;
-        }
-        wizard.UpdateEnergy(newEnergy);
-
-        // The client has a max energy increase effect applied, so sending it here would double the energy client side.
-        var magicSchool = wizard.MagicSchoolBehavior.MagicSchool;
-        var level = wizard.MagicSchoolBehavior.Level;
-        var baseStats = MagicLevelsConfig.GetPlayerLevelInfo(magicSchool, level);
-        var normMaxEnergy = baseStats.m_petEnergy;
-
-        var networkMessage = new PET_9_PROTOCOL.MSG_PETENERGYTICK() {
-            GlobalID = wizard.GameObject.m_globalID,
-            Energy = newEnergy,
-            MaxEnergy = normMaxEnergy,
-            TickTime = (int) wizard.PetOwnerBehavior.LastEnergyTickEpoch
-        };
-
-        SendToSocket(networkMessage);
-
-        return true;
-    }
-
     private void CastEmoteCantrip(CantripsSpellTemplate cantrip, ref CANTRIPSMESSAGES_57_PROTOCOL.MSG_CASTEFFECT castEffect) {
         castEffect.AnimationName = cantrip.m_animationNames[0];
     }
@@ -351,8 +327,7 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
     }
 
     private void CastTeleportCantrip(CantripsSpellTemplate cantrip) {
-        // "<zone>" lands at the zone's start; "<zone>=<location>" at that location (Teleport to Buttersfield:
-        // "Wysteria/PA_Hub=Target_TeleportToHampshireButtersfield").
+        // "<zone>" lands at the zone's start; "<zone>=<location>" at that location.
         string destination = cantrip.m_effectParameter.ToString();
         int split = destination.IndexOf('=');
         var tpmsg = new ZONE_102_PROTOCOL.MSG_ZONETRANSFER {

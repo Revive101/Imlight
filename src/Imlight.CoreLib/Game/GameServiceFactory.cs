@@ -95,7 +95,8 @@ public class GameServiceFactory : ServiceFactory {
         typeof(CrownShopService),
         typeof(GiftingService),
         typeof(EmoteService),
-        typeof(MonstrologyService)
+        typeof(MonstrologyService),
+        typeof(GardeningService)
     ];
 
     public static Props Props() 

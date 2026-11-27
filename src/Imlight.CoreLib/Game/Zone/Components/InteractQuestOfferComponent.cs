@@ -76,6 +76,7 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
     public string NpcTextKey => null;
     public string StateName => "";
     public string InteractWizBang => "";
+    public bool PreemptsOtherServices => true;
     public string DisplayKey => "";
 
     private WizBangs _wizBang = WizBangs.None;

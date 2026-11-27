@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -73,6 +73,13 @@ public interface IServiceComponent {
 
     float DEFAULT_INTERACTION_RADIUS => 300.0f;
 
+    /// <summary>
+    /// Whether this component's options, when it has any, are the only ones the NPC offers: a quest to offer or a quest
+    /// goal to finish comes first, as in retail, so the client goes straight to its dialog and the NPC's shop or training
+    /// waits until it is done.
+    /// </summary>
+    bool PreemptsOtherServices => false;
+
 }
 
 internal sealed class InteractServiceMementoComponent(ZoneEntity entity) 
@@ -89,8 +96,8 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
     private readonly Dictionary<ulong, IActorRef> _playersInInteractionRange = [];
     private readonly Dictionary<ulong, IActorRef> _playersInRenderRange = [];
     // Players in interaction range who had nothing to be offered, asked again each wizbang update: a quest can
-    // reach this NPC's goal while they stand by it (Kogasha's ghost appears the moment his duel is won, a moment
-    // before the defeat goal completes).
+    // reach this NPC's goal while they stand by it (an NPC that appears the moment a duel is won, a moment before
+    // the defeat goal completes).
     private readonly HashSet<IActorRef> _playersAwaitingOptions = [];
     private List<IServiceComponent> _serviceComponents = [];
     private Dictionary<int, IServiceComponent> _optionIndexToComponent = [];
@@ -379,16 +386,20 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
         _optionIndexToComponent.Clear();
         _componentFirstOption.Clear();
         var allOptions = new List<ServiceOptionBase>();
-        var componentsWithOptions = new List<IServiceComponent>();
-        foreach (var component in _serviceComponents) {
-            var componentOptions = component.GetServiceOptions(playerCharacter).ToList();
-            if (componentOptions.Count > 0) {
-                componentsWithOptions.Add(component);
-            }
+        var offered = _serviceComponents
+            .Select(component => (component, options: component.GetServiceOptions(playerCharacter).ToList()))
+            .Where(offer => offer.options.Count > 0)
+            .ToList();
 
-            if (componentOptions.Count > 0) {
-                _componentFirstOption[component] = allOptions.Count;
-            }
+        // A component that preempts the others offers alone (an NPC with a quest to offer opens it, not its menu of
+        // shop and training).
+        if (offered.Any(offer => offer.component.PreemptsOtherServices)) {
+            offered = [.. offered.Where(offer => offer.component.PreemptsOtherServices)];
+        }
+
+        var componentsWithOptions = offered.Select(offer => offer.component).ToList();
+        foreach (var (component, componentOptions) in offered) {
+            _componentFirstOption[component] = allOptions.Count;
 
             foreach (var option in componentOptions) {
                 // The client echoes this index, so it has to be the flat index used to route it.

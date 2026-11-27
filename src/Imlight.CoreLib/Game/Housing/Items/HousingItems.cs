@@ -41,6 +41,9 @@
  *   (GameObjectTemplate::FindPetItemBehaviorTemplate 0x14047e300, FindMountItemBehaviorTemplate 0x1404222f0).
  * - Kind names: BaseClientBlobPatcher::MSG_PatchAddHousingObject 0x14220d580. A pet's or mount's look comes from the entry
  *   string, the serialized item behavior: ClientHousingBlobStrategy::LoadMountOrPetBlobObject 0x140f2faf0.
+ * - The gardening shed (GardeningShedBehavior) has a kind of its own, "SeedShed", whose entry string
+ *   is its seed list (mask 0x10000 writes m_seedList, as the client reads it), patched with
+ *   MSG_PATCHHOUSINGGARDENINGSHED. Its seeds are kept on its item, so it is picked up with them.
  * - The Monstrodome (MonsterArenaBehavior) has a kind of its own, "MonsterArena", whose entry string is its arena (the
  *   creatures added, MSG_PATCHMONSTERARENA updates it). It may be placed before entering it works.
  * - The attic needs one blob: the client loads every attic subtype the same way and decides custom entries by their string
@@ -55,7 +58,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/21/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -96,15 +99,18 @@ internal static class HousingItems {
     internal const string MOUNT_SUB_TYPE = "Mount";
     internal const string MONSTER_ARENA_SUB_TYPE = "MonsterArena";
     internal const string ATTIC_SUB_TYPE = "Attic";
+    internal const string SEED_SHED_SUB_TYPE = "SeedShed";
     private const string NOT_PLACEABLE_ADJECTIVE = "NotPlaceable";
     private const uint PET_PROPERTY_MASK = 1u << 7;
     private const uint MOUNT_PROPERTY_MASK = 1u << 16;
 
-    // The Monstrodome's arena: the client loads its entry string into the MonsterArenaBehavior with this mask
-    // (r814545: the house object loader 0x140f5dd00 calls 0x140f66e00 with 0x10000).
+    // The Monstrodome's arena: the client loads its entry string into the MonsterArenaBehavior with this mask.
     private const uint MONSTER_ARENA_PROPERTY_MASK = 1u << 16;
 
-    private static readonly string[] s_liveSubTypes = [ITEM_SUB_TYPE, PET_SUB_TYPE, MOUNT_SUB_TYPE, MONSTER_ARENA_SUB_TYPE];
+    // The gardening shed's seeds: its entry string is its GardeningShedBehavior's seed list, read like the arena's.
+    private const uint SEED_SHED_PROPERTY_MASK = 1u << 16;
+
+    private static readonly string[] s_liveSubTypes = [ITEM_SUB_TYPE, PET_SUB_TYPE, MOUNT_SUB_TYPE, MONSTER_ARENA_SUB_TYPE, SEED_SHED_SUB_TYPE];
     private static readonly StripedLocks s_backpackLocks = new();
 
     // Behaviors of server features that are not built yet. The client offers such an item for placing, so the server refuses
@@ -122,7 +128,6 @@ internal static class HousingItems {
         typeof(TrainBehaviorTemplate),
         typeof(EquipmentBehaviorTemplate),
         typeof(AquariumBehaviorTemplate),
-        typeof(GardeningShedBehaviorTemplate),
         typeof(BreadCrumbBehaviorTemplate),
         typeof(GearVaultBehaviorTemplate),
         typeof(JewelVaultBehaviorTemplate),
@@ -222,6 +227,10 @@ internal static class HousingItems {
             return MOUNT_SUB_TYPE;
         }
 
+        if (behaviors.OfType<GardeningShedBehaviorTemplate>().Any()) {
+            return SEED_SHED_SUB_TYPE;
+        }
+
         return behaviors.OfType<MonsterArenaBehaviorTemplate>().Any() ? MONSTER_ARENA_SUB_TYPE : ITEM_SUB_TYPE;
     }
 
@@ -238,6 +247,7 @@ internal static class HousingItems {
                 PET_SUB_TYPE => (byte[]) HousingBlobs.Serialize(PetBehaviorOf(item), PET_PROPERTY_MASK, versionable: true),
                 MOUNT_SUB_TYPE => (byte[]) HousingBlobs.Serialize(MountBehaviorOf(item, itemGid), MOUNT_PROPERTY_MASK, versionable: true),
                 MONSTER_ARENA_SUB_TYPE => (byte[]) HousingBlobs.Serialize(ArenaBehaviorOf(item), MONSTER_ARENA_PROPERTY_MASK, versionable: true),
+                SEED_SHED_SUB_TYPE => (byte[]) HousingBlobs.Serialize(ShedBehaviorOf(item), SEED_SHED_PROPERTY_MASK, versionable: true),
                 _ => null,
             };
         } catch (InvalidOperationException exception) {
@@ -358,7 +368,7 @@ internal static class HousingItems {
     /// <summary>
     /// Builds a Monstrodome's entry string for its creatures, as its placement does.
     /// </summary>
-    /// <param name="item">The Monstrodome's item document, or <c>null</c>; its arena behavior is copied.</param>
+    /// <param name="item">The Monstrodome's item document, or null; its arena behavior is copied.</param>
     /// <param name="creatures">The creature templates in the arena.</param>
     /// <returns>The serialized arena behavior.</returns>
     internal static byte[] ArenaData(WizClientObjectItem item, List<uint> creatures) {
@@ -366,6 +376,28 @@ internal static class HousingItems {
 
         return (byte[]) HousingBlobs.Serialize(arena, MONSTER_ARENA_PROPERTY_MASK, versionable: true);
     }
+
+    /// <summary>
+    /// Builds a gardening shed's entry string for its seeds.
+    /// </summary>
+    /// <param name="item">The shed's item document, or null.</param>
+    /// <param name="seeds">The seed templates in the shed, one entry a seed.</param>
+    /// <returns>The serialized shed behavior.</returns>
+    internal static byte[] ShedData(WizClientObjectItem item, List<uint> seeds) {
+        var shed = ShedBehaviorOf(item) with { m_seedList = [.. seeds] };
+
+        return (byte[]) HousingBlobs.Serialize(shed, SEED_SHED_PROPERTY_MASK, versionable: true);
+    }
+
+    /// <summary>
+    /// The seeds in a gardening shed's item: one entry a seed.
+    /// </summary>
+    internal static List<uint> ShedSeedsOf(WizClientObjectItem item) => [.. ShedBehaviorOf(item).m_seedList ?? []];
+
+    private static GardeningShedBehavior ShedBehaviorOf(WizClientObjectItem item)
+        => item is not null && CoreObjectFactory.FindBehaviorInstance<GardeningShedBehavior>(item, out var shed)
+            ? shed
+            : new GardeningShedBehavior { m_seedList = [] };
 
     internal static MonsterArenaBehavior ArenaBehaviorOf(WizClientObjectItem item)
         => item is not null && CoreObjectFactory.FindBehaviorInstance<MonsterArenaBehavior>(item, out var arena)

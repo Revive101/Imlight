@@ -699,4 +699,25 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
 
     }
 
+    /// <summary>
+    /// The housing service's garden timer: grows the plants of the house the player is in.
+    /// </summary>
+    public sealed class MSG_GARDENGROWTHTICK : IServerMessage {
+
+        public byte MessageOrder { get; } = 76;
+        public byte ServiceID { get; } = 103;
+
+    }
+
+    /// <summary>
+    /// The housing service's timer for the second half of a growth: the grown plants are added once the old stages have
+    /// faded out.
+    /// </summary>
+    public sealed class MSG_GARDENREGROWTICK : IServerMessage {
+
+        public byte MessageOrder { get; } = 77;
+        public byte ServiceID { get; } = 103;
+
+    }
+
 }

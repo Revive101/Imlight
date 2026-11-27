@@ -490,6 +490,14 @@ public class Wizard {
         WizardCollection.UpdateCharacterGameStats(this);
     }
 
+    public void UpdateGardening(byte level, int xp) {
+        GameStats.m_gardeningLevel = level;
+        GameStats.m_gardeningXP = xp;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
     public void UpdateCantripLevel(byte newCantripLevel) {
         GameStats.m_cantripLevel = newCantripLevel;
 

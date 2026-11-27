@@ -27,6 +27,7 @@ using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.Player;
+using Imlight.CoreLib.WizardData.Models.World;
 
 namespace Imlight.CoreLib.Game.Spells;
 
@@ -83,20 +84,30 @@ internal static class SpellTeacher {
 
     /// <summary>
     /// True for a spell trained for gold (its template's m_baseCost), not training points, at a rank its trainer entry's
-    /// Level gives: a cantrip (cantrip rank) or a Monstrology Extract spell (Monstrology rank). Their trainers are the
-    /// client's MonsterMagicTrainingService, whose window prices in gold.
+    /// Level gives: a cantrip (cantrip rank), a Monstrology Extract spell (Monstrology rank) or a garden spell (gardening
+    /// rank). Their trainers are the client's MonsterMagicTrainingService (a gardening vendor's: GardenTrainingService),
+    /// whose window prices in gold.
     /// </summary>
     internal static bool IsTrainedForGold(SpellTemplate spell)
-        => spell is CantripsSpellTemplate || Monstrology.MonstrologyProgress.IsExtractSpell(spell);
+        => spell is CantripsSpellTemplate or GardenSpellTemplate || Monstrology.MonstrologyProgress.IsExtractSpell(spell);
 
     /// <summary>
-    /// True when the wizard can pay for a spell trained for gold and has the rank its trainer entry's Level gives. The
-    /// trainer window and the purchase both ask this.
+    /// True when the wizard can pay for a spell trained for gold, has the rank its trainer entry's Level gives (a garden
+    /// spell's: the gardening rank) and knows the spell the entry requires, if any. The trainer window and the purchase
+    /// both ask this.
     /// </summary>
-    internal static bool MeetsGoldTerms(Wizard wizard, int entryLevel, SpellTemplate spell) {
-        int rank = spell is CantripsSpellTemplate ? wizard.GameStats.m_cantripLevel : wizard.GameStats.m_monsterMagicLevel;
+    internal static bool MeetsGoldTerms(Wizard wizard, NPCSpellEntry entry, SpellTemplate spell) {
+        if (entry.RequiredSpellID != 0 && !wizard.SpellbookBehavior.HasSpell((uint) entry.RequiredSpellID)) {
+            return false;
+        }
 
-        return rank >= entryLevel && wizard.GameStats.m_currentGold >= spell.m_baseCost;
+        int rank = spell switch {
+            CantripsSpellTemplate => wizard.GameStats.m_cantripLevel,
+            GardenSpellTemplate => wizard.GameStats.m_gardeningLevel,
+            _ => wizard.GameStats.m_monsterMagicLevel,
+        };
+
+        return rank >= entry.Level && wizard.GameStats.m_currentGold >= spell.m_baseCost;
     }
 
     /// <summary>
