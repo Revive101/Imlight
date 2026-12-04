@@ -37,11 +37,12 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Akka.Actor;
 using Imcodec.CoreObject;
 using Imcodec.IO;
@@ -57,6 +58,7 @@ using Imlight.CoreLib.Game.Pet.Progression;
 using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
+using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
@@ -65,7 +67,11 @@ namespace Imlight.CoreLib.Game.Services;
 internal class CombatService(SessionActor sessionActor) : MessageService(sessionActor) {
 
     private const uint NO_AGGRO_EFFECT_STRINGID = 1618528611;
-    private const uint NO_AGGRO_EFFECT_DURATION_IN_SECONDS = 20;
+    private const uint NO_AGGRO_EFFECT_DURATION_IN_SECONDS = 5;
+    // A Monstrodome echo's gold, for each rank of the creature (Imlight's own numbers).
+    private const int ECHO_GOLD_MIN = 20;
+    private const int ECHO_GOLD_MAX = 50;
+    private const string EXTRACT_EVENT_PREFIX = "ExtractAnimus_";
 
     private readonly CoreObjectSerializer _effectSerializer = new(
         behaviors: SerializerFlags.None
@@ -125,6 +131,11 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
         _currentDuelActor = null;
         EquipMountSubtle();
 
+        // Quitting the game mid-duel: the client logs out from here.
+        if (message.LoggingOut) {
+            return;
+        }
+
         // We've fled or have been defeated in this duel. Send us back to the world hub.
         var hubMsg = new ZONE_102_PROTOCOL.MSG_SENDTOHUB();
         TellOtherServices(hubMsg);
@@ -156,6 +167,14 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             new COMBAT_106_PROTOCOL.MSG_NOAGGROGRACEOVER(),
             TimeSpan.FromSeconds(NO_AGGRO_EFFECT_DURATION_IN_SECONDS));
 
+        // A Monstrodome's echoes give gold only, and the Animus extracted from them.
+        if (message.EchoDuel) {
+            GrantEchoGold(message.MobTemplateIds);
+            KeepExtractedAnimus(message.ExtractedAnimus, message.MonstrologyXp);
+
+            return;
+        }
+
         // Gain 3 XP per pip used in the duel.
         var usedPips = message.UsedPips;
         var xpGained = usedPips * 3;
@@ -168,6 +187,74 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
         PetCombatXp.Award(SessionActor.ActorRef, GetActiveGameObject(), GetActiveWizard());
 
         GrantMobLoot(message.MobTemplateIds);
+        KeepExtractedAnimus(message.ExtractedAnimus, message.MonstrologyXp);
+    }
+
+    /// <summary>
+    /// The Monstrology Animus extracted in a won duel goes into the tome, with its XP.
+    /// </summary>
+    private void KeepExtractedAnimus(Dictionary<uint, int> animus, int xp) {
+        if (animus is not { Count: > 0 }) {
+            return;
+        }
+
+        var wizard = GetActiveWizard();
+        foreach (var (creature, count) in animus) {
+            wizard.AddMonsterAnimus(creature, count);
+        }
+
+        var total = animus.Values.Sum();
+
+        SendToSocket(new WIZARD2_53_PROTOCOL.MSG_DISPLAYCOLLECTEDESSENCES {
+            EssenceData = Monstrology.MonstrologyExtraction.EssenceData(wizard.GameObjectID, animus),
+        });
+        SendToSocket(Monstrology.MonsterTome.TomeMessage(wizard));
+        TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT {
+            Kind = BadgeEventKind.Count,
+            Adjective = Monstrology.MonstrologyProgress.ANIMUS_BADGE_EVENT,
+            Amount = (uint) total,
+        });
+        Monstrology.MonstrologyProgress.AddXp(SessionActor.ActorRef, wizard, xp);
+        PostExtractQuestEvents(animus);
+        Logger.Information("{Wizard} kept {Animus} Animus of {Creatures} creatures and {Xp} Monstrology XP.",
+            Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), total, animus.Count, xp));
+    }
+
+    /// <summary>
+    /// Imlight's own convention, for a quest's event goal (no retail data says how live completes a goal to extract
+    /// Animus): Animus kept from a creature posts "ExtractAnimus_<adjective>" for each of its adjectives
+    /// ("ExtractAnimus_Undead", "ExtractAnimus_Lost_Soul") and "ExtractAnimus_<template ID>".
+    /// </summary>
+    private void PostExtractQuestEvents(Dictionary<uint, int> animus) {
+        var events = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (creature, count) in animus) {
+            if (count <= 0) {
+                continue;
+            }
+
+            events.Add($"{EXTRACT_EVENT_PREFIX}{creature}");
+            var adjectives = (CoreObjectFactory.GetCoreTemplate(creature) as GameObjectTemplate)?.m_adjectiveList ?? [];
+            foreach (var adjective in adjectives) {
+                events.Add($"{EXTRACT_EVENT_PREFIX}{(string) adjective}");
+            }
+        }
+
+        foreach (var eventName in events) {
+            SessionActor.ActorRef.Tell(new ZONE_102_PROTOCOL.MSG_ZONEEVENTFORQUESTS { EventName = eventName }, Self);
+        }
+    }
+
+    private void GrantEchoGold(ulong[] echoTemplateIds) {
+        // 20 to 50 gold times the creature's rank, for each echo (its NPC level, as Monstrology ranks it).
+        var gold = 0;
+        foreach (var templateId in echoTemplateIds ?? []) {
+            var rank = Monstrology.MonstrologyProgress.CreatureRank(CoreObjectFactory.GetCoreTemplate((uint) templateId) as GameObjectTemplate);
+            gold += Random.Shared.Next(ECHO_GOLD_MIN, ECHO_GOLD_MAX + 1) * Math.Max(1, rank);
+        }
+
+        if (gold > 0) {
+            LootGranter.GrantAndDisplay(SessionActor.ActorRef, GetActiveWizard(), new WizardData.Models.World.DropTableResult { GoldAmount = gold });
+        }
     }
 
     private void GrantMobLoot(ulong[] defeatedMobTemplateIds) {
@@ -203,6 +290,13 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
         };
         _currentDuelActor.Tell(msg);
     }
+
+    [MessageHandler(typeof(DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_DISMISS_SUMMON))]
+    private void ReceiveDismissSummon(DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_DISMISS_SUMMON message)
+        => _currentDuelActor?.Tell(new COMBAT_106_PROTOCOL.MSG_ACTORDISMISSSUMMON {
+            Actor = SessionActor.ActorRef,
+            SubCircle = message.Subcircle,
+        });
 
     [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_SetDeckArchmastery))]
     private void ReceiveSetDeckArchmastery(WIZARD3_56_PROTOCOL.MSG_SetDeckArchmastery message) {
@@ -265,6 +359,11 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             return;
         }
 
+        Logger.Debug("Session {SessionId} combat move: type {Type}, card {Card}, raw target {Target} (0x{TargetHex}), " +
+                     "shadow pact target {ShadowPact}, tiered spell {Tiered}",
+            Logger.Args(SessionActor.SessionID, message.MoveType, message.SpellSelection, message.SpellTarget,
+                message.SpellTarget.ToString("X"), message.ShadowPactTarget, message.SelectedTieredSpellID));
+
         // The spell target given by the client is logarithmic. We need to convert it to a linear scale.
         // A selection of 0 means a target of self.
         int actualSelection = (int) Math.Log(message.SpellTarget, 2);
@@ -274,6 +373,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             MoveType = message.MoveType,
             SpellSelection = message.SpellSelection,
             SpellTarget = (uint) actualSelection,
+            RawSpellTarget = message.SpellTarget,
             TimeLeft = message.TimeLeft
         };
         _currentDuelActor.Tell(msg);
@@ -283,21 +383,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
     private void ReceiveNoAggroGraceOver()
         => RemoveNoAggroEffect();
 
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_CLIENTMOVE))]
-    private void ReceiveClientMove(GAME_5_PROTOCOL.MSG_CLIENTMOVE message) {
-        var wizard = GetActiveWizard();
-        if (wizard is not null && wizard.IsInCombatGrace) {
-            RemoveNoAggroEffect();
-        }
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_JUMP))]
-    private void ReceiveClientJump(GAME_5_PROTOCOL.MSG_JUMP message) {
-        var wizard = GetActiveWizard();
-        if (wizard is not null && wizard.IsInCombatGrace) {
-            RemoveNoAggroEffect();
-        }
-    }
+    // Moving or jumping does not end the grace: it is there so the player can walk out of harm's way.
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_SENDTOHUB))]
     private void ReceiveSendToHub(ZONE_102_PROTOCOL.MSG_SENDTOHUB message) {
@@ -308,14 +394,6 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
 
     [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT))]
     private void ReceiveClientDisconnect(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT message) {
-        if (_currentDuelActor != null) {
-            GetActiveWizard().IsInDuel = false;
-        }
-        _currentDuelActor?.Tell(message, SessionActor.ActorRef);
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT))]
-    private void ReceiveQueryLogout(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT message) {
         if (_currentDuelActor != null) {
             GetActiveWizard().IsInDuel = false;
         }

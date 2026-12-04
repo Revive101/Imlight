@@ -33,7 +33,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 3/18/2025
+ * Last Updated: 11/28/2026
  */
 
 using System.Collections.Generic;
@@ -41,6 +41,8 @@ using System.Linq;
 using Akka.Actor;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Spells;
+using Imlight.CoreLib.Game.Badges;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.Zone.Core;
 using Imlight.CoreLib.Shared.Resources;
@@ -52,7 +54,12 @@ namespace Imlight.CoreLib.Game.Zone.Components;
 
 internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityComponent(entity), IServiceComponent, IComponentFactory {
 
-    public string ServiceName     => "WizTrainingService";
+    // A trainer of spells trained for gold (cantrips, Monstrology's Extract spells) is
+    // the client's "MonsterMagicTrainingService": its training window then prices in gold and, when the first spell's
+    // school is "Cantrips", shows the cantrip doodles. A gardening vendor's garden spells (its template's
+    // GardenTrainingBehavior, from SpiralDB) are its "GardenTrainingService".
+    public string ServiceName     => _sellsGardenSpells ? "GardenTrainingService"
+                                   : _sellsForGold ? "MonsterMagicTrainingService" : "WizTrainingService";
     public string NpcIcon         => null;
     public string NpcNameKey      => null;
     public string NpcTextKey      => "GUI_NPCInteractText";
@@ -62,6 +69,8 @@ internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityCo
     public string DisplayKey      => "GUI_ShopOptionEquipment";
 
     public List<NPCSpellEntry> SpellInventory { get; private set; } = [];
+    private bool _sellsForGold;
+    private bool _sellsGardenSpells;
     private List<ServiceOptionBase> _serviceOptionBases = [];
 
     public static bool ShouldAttachToEntity(CoreTemplate template)
@@ -81,6 +90,10 @@ internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityCo
         }
 
         SpellInventory = spellInventory.Spells;
+        _sellsForGold = SpellInventory.Count > 0
+            && SpellInventory.All(spell => SpellTeacher.IsTrainedForGold(CoreObjectFactory.GetCoreTemplate(spell.TemplateID) as SpellTemplate));
+        _sellsGardenSpells = SpellInventory.Count > 0
+            && SpellInventory.All(spell => CoreObjectFactory.GetCoreTemplate(spell.TemplateID) is GardenSpellTemplate);
         InitializeServiceBases();
     }
 
@@ -111,6 +124,20 @@ internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityCo
             }
             else {
                 newBase.m_trainingCost = SpellInventory[i].TrainingPoints;
+            }
+
+            // A spell trained for gold (a cantrip, an Extract spell, a garden spell) costs its template's m_baseCost, shown as the cost
+            // in the gold training window, and needs the rank its entry's Level gives (the window's "Lvl" column).
+            if (SpellTeacher.IsTrainedForGold(spellTemplate)) {
+                newBase.m_trainingCost = spellTemplate.m_baseCost;
+                // The client's gold training window keeps this flag (it checks the option's requirements only when
+                // it is set), so it must already answer for the badges the purchase needs, or Train can be pressed
+                // for a spell the server then refuses.
+                newBase.m_bCanTrain = SpellTeacher.MeetsGoldTerms(wizard, SpellInventory[i], spellTemplate)
+                    && !BadgeGate.Blocks(spellTemplate.m_purchaseRequirements, null, null, wizard, ZoneActor);
+                newBase.m_failedRequirement = null;
+                newServiceOptions.Add(newBase);
+                continue;
             }
 
             // Check if wizard has enough training points to train the spell, and if the
@@ -206,7 +233,9 @@ internal sealed class InteractTrainerComponent(ZoneEntity entity) : ZoneEntityCo
                 };
             }
             else {
-                spellOption.m_requirements = null;
+                // A cantrip's own purchase requirements (its rank's badge, and a story badge from rank 2 on): the client
+                // checks an option's requirements before it lets Train be pressed.
+                spellOption.m_requirements = (spellTemplate as CantripsSpellTemplate)?.m_purchaseRequirements;
             }
 
             _serviceOptionBases.Add(spellOption);

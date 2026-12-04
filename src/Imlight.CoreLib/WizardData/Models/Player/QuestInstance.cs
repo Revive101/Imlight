@@ -119,17 +119,6 @@ public class QuestInstance {
         return false;
     }
 
-    public bool IsReadyForTurnIn() {
-        // Check if all goals are completed.
-        var allCompleted = GoalProgress.All(goal => goal.CurrentProgress == int.MaxValue);
-
-        // Check if the last goal is a persona goal,
-        var lastIsPersona = GoalProgress.Length > 0 &&
-            GoalProgress[^1].GoalType == GOAL_TYPE.GOAL_TYPE_PERSONA;
-
-        return allCompleted || lastIsPersona;
-    }
-
 }
 
 public class GoalInstance {

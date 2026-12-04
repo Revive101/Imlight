@@ -88,24 +88,71 @@ public class PetFactory : RootDirectoryResourceSingleton<PetFactory>, IMemoryStr
         }
 
         var parsedHatchRate = ParseHatchRate(petItemBehaviorTemplate.m_sHatchRate);
+        var petItem = new ClientPetItemBehavior() {
+            m_level = (byte) (preHatch ? 1 : 0),
+            m_XP = 0,
+            m_hatchedTimeSecs = (uint) (preHatch ? 0 : parsedHatchRate),
+        };
+        var petName = new ClientPetNameBehavior() {
+            m_eRace = petItemBehaviorTemplate.m_eRace,
+            m_eGender = petItemBehaviorTemplate.m_eGender,
+        };
+
+        // The client reads an item's behaviors in its template's order, all of them: a pet whose template also places it
+        // in a house (FurnitureInfoBehavior, the Toaddle's) and that lacks it makes the whole character unreadable.
+        var behaviors = TemplateBehaviors(template.m_templateID);
         var pet = new WizClientObjectItem {
             m_characterId = (GID) ownerId,
             m_globalID = RandomGen.GenerateGUID(),
             m_templateID = template.m_templateID,
-            m_inactiveBehaviors = [
-                new ClientPetItemBehavior() {
-                    m_level = (byte) (preHatch ? 1 : 0),
-                    m_XP = 0,
-                    m_hatchedTimeSecs = (uint) (preHatch ? 0 : parsedHatchRate),
-                },
-                new ClientPetNameBehavior() {
-                    m_eRace = petItemBehaviorTemplate.m_eRace,
-                    m_eGender = petItemBehaviorTemplate.m_eGender,
-                }
-            ]
+            m_inactiveBehaviors = behaviors is not null
+                ? [.. behaviors.Select(behavior => behavior switch {
+                    ClientPetItemBehavior item => WithName(petItem, item.m_behaviorTemplateNameID),
+                    ClientPetNameBehavior name => WithName(petName, name.m_behaviorTemplateNameID),
+                    _ => behavior,
+                })]
+                : [petItem, petName],
         };
 
         return pet;
+    }
+
+    /// <summary>
+    /// Completes a pet item stored without every behavior of its template (made before CreatePet built them all): each
+    /// behavior in template order, the pet's own where it has one. The client cannot read a character holding such a pet.
+    /// </summary>
+    /// <returns><c>true</c> when the item was changed.</returns>
+    public static bool CompleteBehaviors(WizClientObjectItem item) {
+        var templateId = item is null ? 0 : (uint) (ulong) item.m_templateID;
+        if (item is null || !IsPetTemplate(templateId) || TemplateBehaviors(templateId) is not { Count: > 0 } complete) {
+            return false;
+        }
+
+        var own = (item.m_inactiveBehaviors ?? []).Where(behavior => behavior is not null).ToList();
+        if (complete.Count == own.Count && complete.Zip(own).All(pair => pair.First.GetType() == pair.Second.GetType())) {
+            return false;
+        }
+
+        item.m_inactiveBehaviors = [.. complete.Select(behavior => own.FirstOrDefault(mine => mine.GetType() == behavior.GetType()) ?? behavior)];
+
+        return true;
+    }
+
+    // A template's behaviors in its order, each a new instance; null when one has no class the client keeps (an item with a
+    // null behavior desyncs the client as well) or the pet's own behaviors are not among them.
+    private static List<BehaviorInstance> TemplateBehaviors(uint templateId) {
+        var behaviors = CoreObjectFactory.InitializeCoreObjectBehaviors(new WizClientObjectItem(), (ulong) templateId).m_inactiveBehaviors;
+
+        return behaviors is { Count: > 0 } && behaviors.All(behavior => behavior is not null)
+               && behaviors.OfType<ClientPetItemBehavior>().Any() && behaviors.OfType<ClientPetNameBehavior>().Any()
+            ? behaviors
+            : null;
+    }
+
+    private static T WithName<T>(T behavior, uint nameId) where T : BehaviorInstance {
+        behavior.m_behaviorTemplateNameID = nameId;
+
+        return behavior;
     }
 
     /// <summary>

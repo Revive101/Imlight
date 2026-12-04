@@ -32,7 +32,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 3/18/2025
+ * Last Updated: 11/25/2026
  */
 
 using Imcodec.ObjectProperty.TypeCache;
@@ -260,13 +260,7 @@ internal class CombatDeck {
             return null;
         }
 
-        // Player must have more total cards available than hand size to draw from vault.
-        // This prevents drawing from the sideboard when the regular deck still has cards.
-        var totalAvailableCards = RemainingCardCount + VaultRemainingCount + LastGivenHand.Count;
-        if (totalAvailableCards <= _handSize) {
-            return null;
-        }
-
+        // As on retail, Draw takes a treasure card whenever the hand has room, however small the deck.
         var randomIndex = Random.Shared.Next(0, _treasureVaultUsed.Count);
         var vaultData = _treasureVaultUsed[randomIndex];
 

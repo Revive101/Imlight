@@ -43,7 +43,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/15/2026
+ * Last Updated: 11/27/2026
  */
 
 using System;
@@ -51,13 +51,16 @@ using System.Collections.Generic;
 using System.Linq;
 using Akka.Actor;
 using Imcodec.MessageLayer.Generated;
+using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Gardening;
 using Imlight.CoreLib.Game.Housing.Access;
 using Imlight.CoreLib.Game.Housing.Attics;
 using Imlight.CoreLib.Game.Housing.Houses;
 using Imlight.CoreLib.Game.Housing.Items;
+using Imlight.CoreLib.Game.World;
 using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
@@ -69,6 +72,20 @@ namespace Imlight.CoreLib.Game.Services;
 
 internal class HousingService(SessionActor sessionActor) : MessageService(sessionActor) {
 
+    private const string OBJECT_PROMPT_TIMER = "house-object-prompt";
+    private static readonly TimeSpan OBJECT_PROMPT_INTERVAL = TimeSpan.FromSeconds(0.5);
+    private const string GARDEN_GROWTH_TIMER = "garden-growth";
+    private static readonly TimeSpan GARDEN_GROWTH_INTERVAL = TimeSpan.FromSeconds(10);
+    private const string GARDEN_REGROW_TIMER = "garden-regrow";
+    private static readonly TimeSpan GARDEN_FADE_DELAY = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan GARDEN_LOAD_DELAY = TimeSpan.FromSeconds(3);
+    private const float OBJECT_PROMPT_RADIUS = 200f;
+    // A house object's global id: (the zone's server proc id << 48) | (9 << 40) | its entry's id, as the client builds it
+    // (HousingGids; the proc id is the DynamicServerProcID of MSG_LOGINCOMPLETE).
+
+    // The house objects whose interaction this player is offered now.
+    private readonly HashSet<ulong> _promptedObjects = [];
+
     private const uint STATUS_LIST_ELIGIBLE = 0;
     private const uint STATUS_ADD = 1;
     private const uint STATUS_REMOVE = 2;
@@ -76,6 +93,8 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
     private const uint STATUS_DECORATE = 4;
 
     private HouseState _house;
+    private readonly List<WIZARDHOUSING_50_PROTOCOL.MSG_PATCHGARDENING> _pendingGardenAdds = [];
+    private readonly List<WIZARDHOUSING_50_PROTOCOL.MSG_PATCHGARDENING> _pendingGardenFlags = [];
     private readonly AtticViewer _atticViewer = new();
 
     protected static Props Props(SessionActor parentActor)
@@ -104,12 +123,21 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         }
 
         _house = house;
+        _promptedObjects.Clear();
+        Timers.StartPeriodicTimer(OBJECT_PROMPT_TIMER, new CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTPROMPTTICK(), OBJECT_PROMPT_INTERVAL);
+        Timers.StartPeriodicTimer(GARDEN_GROWTH_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK(), GARDEN_GROWTH_INTERVAL);
+
+        // The plants grow while nobody is in the house, but their needs come only while it is loaded: the garden is brought up
+        // to now, its overdue needs rolled again, before the client is told its revision.
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        house.ChangeGarden(plot => GardenGrowth.Grow(plot, now, loaded: false), now);
 
         // The client compares this with its cached copy and asks for the blob only when they differ.
         var request = new BlobRequest {
             m_type = HousingBlobs.BLOB_TYPE,
             m_associatedGID = house.LotGid,
-            m_blobRequestObjectList = [.. HousingItems.LiveSubTypes.Select(subType => BlobRequestOf(house.Snapshot(subType)))],
+            m_blobRequestObjectList = [.. HousingItems.LiveSubTypes.Select(subType => BlobRequestOf(house.Snapshot(subType))),
+                                       GardenBlob.RequestOf(house.Garden())],
         };
         SendToSocket(new WIZARDHOUSING_50_PROTOCOL.MSG_REQUEST_BLOBS { Data = HousingBlobs.Serialize(request) });
     }
@@ -146,7 +174,11 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         }
 
         foreach (var subType in subTypes) {
-            SendBlob(house, subType);
+            if (subType == GardenBlob.SUB_TYPE) {
+                SendGardenBlob(house);
+            } else {
+                SendBlob(house, subType);
+            }
         }
 
         if (house.OwnerCharId != wizard.CharId && house.IsDecorator(wizard.CharId)) {
@@ -239,6 +271,11 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
             Data = change.Item.Custom ?? [],
             ColorBits = (sbyte) change.Item.Tint,
         }, isSelfless: false, ZoneBroadcastTarget.Players);
+
+        // The client takes a Monstrodome's creatures from its arena patch, not from the add: a placed one showed empty.
+        if (change.SubType == HousingItems.MONSTER_ARENA_SUB_TYPE) {
+            BroadcastArenaPatch(change, change.Item.Custom ?? []);
+        }
     }
 
     [MessageHandler(typeof(WIZARDHOUSING_50_PROTOCOL.MSG_UPDATEHOUSINGOBJECT))]
@@ -427,6 +464,123 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
             Exceptions = string.Empty,
         });
     }
+
+    [MessageHandler(typeof(WIZARDHOUSING_50_PROTOCOL.MSG_MONSTERMAGICADDMONSTER))]
+    private void ReceiveMonstrodomeAdd(WIZARDHOUSING_50_PROTOCOL.MSG_MONSTERMAGICADDMONSTER message) {
+        if (!TryGetMonstrodome("add a creature to a Monstrodome", message.GlobalID, out var house, out var placed)) {
+            return;
+        }
+
+        var wizard = GetActiveWizard();
+        if (!Monstrodome.TryGetCreature(message.SpellTemplateID, out var spellTemplateId, out var creature)
+                || wizard.SpellbookBehavior.TreasureCardCount(spellTemplateId) <= 0) {
+            HandleForgedRequest($"add spell {message.SpellTemplateID}, not a Summon Monster card they have, to a Monstrodome");
+
+            return;
+        }
+
+        var item = MonstrodomeItem(wizard, placed);
+        var creatures = Monstrodome.Creatures(item);
+        if (creatures.Count >= Monstrodome.MAX_CREATURES) {
+            InformGameClient("The Monstrodome is full.");
+
+            return;
+        }
+
+        creatures.Add(creature);
+        if (!ChangeMonstrodome(house, placed, item, creatures)) {
+            InformGameClient("The creature could not be added.");
+
+            return;
+        }
+
+        // The card is used up.
+        wizard.SpellbookBehavior.RemoveTreasureCard(spellTemplateId);
+        WizardCollection.RemoveTreasureCard(wizard, spellTemplateId);
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_REMOVETREASURESPELLFROMBOOK {
+            SpellID = (int) Imcodec.Cryptography.StringHash.Compute(((SpellTemplate) CoreObjectFactory.GetCoreTemplate(spellTemplateId)).m_name),
+            EnchantmentID = 0,
+            Quantity = 1,
+        });
+        Logger.Information("{0} added creature {1} (card {2}) to their Monstrodome: {3}.", Logger.Args(
+            wizard.PlayerNameBehavior.GetWizardName(), creature, spellTemplateId, string.Join(", ", creatures)));
+    }
+
+    [MessageHandler(typeof(WIZARDHOUSING_50_PROTOCOL.MSG_MONSTERMAGICERASEMONSTER))]
+    private void ReceiveMonstrodomeErase(WIZARDHOUSING_50_PROTOCOL.MSG_MONSTERMAGICERASEMONSTER message) {
+        if (!TryGetMonstrodome("remove a creature from a Monstrodome", message.GlobalID, out var house, out var placed)) {
+            return;
+        }
+
+        var wizard = GetActiveWizard();
+        var item = MonstrodomeItem(wizard, placed);
+        var creatures = Monstrodome.Creatures(item);
+        if (!creatures.Remove(message.MobTemplateID)) {
+            HandleForgedRequest($"remove creature {message.MobTemplateID}, which is not in it, from a Monstrodome");
+
+            return;
+        }
+
+        if (!ChangeMonstrodome(house, placed, item, creatures)) {
+            InformGameClient("The creature could not be removed.");
+
+            return;
+        }
+
+        Logger.Information("{0} removed creature {1} from their Monstrodome: {2}.", Logger.Args(
+            wizard.PlayerNameBehavior.GetWizardName(), message.MobTemplateID, string.Join(", ", creatures)));
+    }
+
+    // The owner's Monstrodome placed in the house they are in, by its object's GID.
+    private bool TryGetMonstrodome(string request, ulong gid, out HouseState house, out PlacedItem placed) {
+        placed = null;
+        if (!TryGetHouse(request, out house)) {
+            return false;
+        }
+
+        if (!house.TryFindByGid(gid, out placed, out var subType) || subType != HousingItems.MONSTER_ARENA_SUB_TYPE) {
+            HandleForgedRequest($"{request} with object {gid}, which is not a Monstrodome in the house");
+
+            return false;
+        }
+
+        return true;
+    }
+
+    // A placed Monstrodome's stored item, which holds its creatures.
+    private static WizClientObjectItem MonstrodomeItem(Wizard wizard, PlacedItem placed)
+        => placed.ItemGid == 0 ? null : WizardItemCollection.GetItem(wizard.CharId, placed.ItemGid);
+
+    // Saves a Monstrodome's creatures on its item and in the house, and patches every client in the house.
+    private bool ChangeMonstrodome(HouseState house, PlacedItem placed, WizClientObjectItem item, List<uint> creatures) {
+        var wizard = GetActiveWizard();
+        if (item is null || !WizardItemCollection.SaveMonsterArena(wizard.CharId, placed.ItemGid, creatures)) {
+            Logger.Warning("The Monstrodome item {ItemId} of character {CharId} could not be saved.",
+                Logger.Args(placed.ItemGid, wizard.CharId));
+
+            return false;
+        }
+
+        var data = HousingItems.ArenaData(item, creatures);
+        var change = house.TryUpdate(placed.Id, stored => stored with { Custom = data });
+        if (!change.Done) {
+            return false;
+        }
+
+        BroadcastArenaPatch(change, data);
+
+        return true;
+    }
+
+    // The client shows a Monstrodome's creatures from its arena patch.
+    private void BroadcastArenaPatch(HouseChange change, byte[] data)
+        => ZoneBroadcast(new WIZARDHOUSING_50_PROTOCOL.MSG_PATCHMONSTERARENA {
+            Data = data,
+            SubType = change.SubType,
+            PackageNumber = 0,
+            VersionNumber = change.Revision,
+            GIDID = change.GidId,
+        }, isSelfless: false, ZoneBroadcastTarget.Players);
 
     [MessageHandler(typeof(WIZARDHOUSING_50_PROTOCOL.MSG_SENDHOUSINGTEXTUREINFO))]
     private void ReceiveSendHousingTextureInfo(WIZARDHOUSING_50_PROTOCOL.MSG_SENDHOUSINGTEXTUREINFO message) {
@@ -716,6 +870,165 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
 
         HouseRegistry.Release(_house);
         _house = null;
+        Timers.Cancel(OBJECT_PROMPT_TIMER);
+        Timers.Cancel(GARDEN_GROWTH_TIMER);
+        Timers.Cancel(GARDEN_REGROW_TIMER);
+        _pendingGardenAdds.Clear();
+        _pendingGardenFlags.Clear();
+        _promptedObjects.Clear();
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK))]
+    private void ReceiveGardenGrowthTick(CHARACTER_103_PROTOCOL.MSG_GARDENGROWTHTICK _) {
+        // Every player in the house ticks; the first to find a stage ended grows it, and everyone sees the patches. The
+        // old stages go now and the new ones come once they have faded (the client fades a removed plant for 3 seconds,
+        // and a plant added meanwhile takes its slot and fades with it).
+        var house = _house;
+        if (house is null || _pendingGardenAdds.Count > 0 || _pendingGardenFlags.Count > 0) {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var patches = house.ChangeGarden(plot => GardenGrowth.Grow(plot, now, loaded: true), now,
+            (long) (GARDEN_FADE_DELAY + GARDEN_LOAD_DELAY).TotalSeconds + 1);
+        SendGardenPatches(patches);
+    }
+
+    /// <summary>
+    /// Sends a garden change to everyone in the house: the patches due now, and the rest once the plants removed have faded.
+    /// </summary>
+    private void SendGardenPatches(GardenBlob.GardenPatches patches) {
+        if (patches.Resend && _house is { } house) {
+            // A pest came or went, or a shield ran out: everyone in the house loads the garden again.
+            ZoneBroadcast(GardenBlob.MessageFor(house.LotGid, house.Garden()), isSelfless: false, ZoneBroadcastTarget.Players);
+
+            return;
+        }
+
+        foreach (var patch in patches.Now) {
+            Logger.Debug("Garden patch {Command} at ({X}, {Y}): {Value}, revision {Revision}.",
+                Logger.Args(patch.Command, patch.PositionX, patch.PositionY, patch.TemplateID, patch.VersionNumber));
+            ZoneBroadcast(patch, isSelfless: false, ZoneBroadcastTarget.Players);
+        }
+
+        if (patches.AfterFade.Count > 0 || patches.AfterLoad.Count > 0) {
+            _pendingGardenAdds.AddRange(patches.AfterFade);
+            _pendingGardenFlags.AddRange(patches.AfterLoad);
+            Timers.StartSingleTimer(GARDEN_REGROW_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK(), GARDEN_FADE_DELAY);
+        }
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK))]
+    private void ReceiveGardenRegrowTick(CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK _) {
+        // First the plants added once the old ones have faded, then (a tick later) their flags once their models have loaded.
+        var due = _pendingGardenAdds.Count > 0 ? _pendingGardenAdds : _pendingGardenFlags;
+        foreach (var patch in due) {
+            ZoneBroadcast(patch, isSelfless: false, ZoneBroadcastTarget.Players);
+        }
+
+        due.Clear();
+        if (_pendingGardenFlags.Count > 0) {
+            Timers.StartSingleTimer(GARDEN_REGROW_TIMER, new CHARACTER_103_PROTOCOL.MSG_GARDENREGROWTICK(), GARDEN_LOAD_DELAY);
+        }
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTPROMPTTICK))]
+    private void ReceiveObjectPromptTick(CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTPROMPTTICK _) {
+        // A house object is built by the client, so no zone entity offers its interaction: a placed Monstrodome is
+        // offered here to a player within reach, as an NPC would offer it, and withdrawn when they walk away.
+        var house = _house;
+        var player = GetActiveGameObject();
+        if (house is null || player is null) {
+            return;
+        }
+
+        var snapshot = house.Snapshot(HousingItems.MONSTER_ARENA_SUB_TYPE);
+        var near = new HashSet<ulong>();
+        for (var slot = 0; slot < snapshot.Slots.Count; slot++) {
+            if (snapshot.Slots[slot] is not { } placed) {
+                continue;
+            }
+
+            var dx = placed.X - player.m_location.X;
+            var dy = placed.Y - player.m_location.Y;
+            var dz = placed.Z - player.m_location.Z;
+            if (dx * dx + dy * dy + dz * dz <= OBJECT_PROMPT_RADIUS * OBJECT_PROMPT_RADIUS) {
+                near.Add(HouseObjectGid(unchecked(snapshot.GidBase + (uint) slot)));
+            }
+        }
+
+        foreach (var gid in near.Where(gid => _promptedObjects.Add(gid))) {
+            OfferMonstrodome(gid);
+        }
+
+        foreach (var gid in _promptedObjects.Where(gid => !near.Contains(gid)).ToList()) {
+            _promptedObjects.Remove(gid);
+            SendToSocket(new GAME_5_PROTOCOL.MSG_LEAVESERVICERANGE { MobileID = gid });
+        }
+    }
+
+    private ulong HouseObjectGid(uint gidId)
+        => HousingGids.ObjectGid(GetActiveWizard().ServerProcId, gidId);
+
+    private void OfferMonstrodome(ulong gid) {
+        if (_house is null || !_house.TryFindByGid(gid, out var placed, out _)
+                || CoreObjectFactory.GetCoreTemplate(placed.TemplateId) is not GameObjectTemplate template) {
+            return;
+        }
+
+        var interactable = template.m_behaviors?.OfType<InteractableBehaviorTemplate>().FirstOrDefault();
+        var memento = new ServiceMementoBase {
+            m_npcIcon = template.m_sIcon.ToString() ?? string.Empty,
+            m_npcNameKey = template.m_displayName.ToString() ?? string.Empty,
+            m_npcTextKey = interactable?.m_interactTextOverride.ToString() ?? string.Empty,
+            m_serviceOptions = [new InteractableOption { m_serviceName = "Interact", m_serviceIndex = 0 }],
+        };
+        if (!new ObjectSerializer(Versionable: false, Behaviors: SerializerFlags.None).Serialize(memento, 4, out var data)) {
+            Logger.Error("Could not serialize the interaction of house object {Gid}.", Logger.Args(gid));
+
+            return;
+        }
+
+        // The client's "MobileID" is the object's global id. A house object takes interact options, not an NPC's: the NPC
+        // message showed no prompt for it.
+        SendToSocket(new GAME_5_PROTOCOL.MSG_SENDINTERACTOPTIONS { MobileID = gid, Options = data });
+        Logger.Debug("Offered the interaction of house object 0x{0:X16} (template {1}).", Logger.Args(gid, placed.TemplateId));
+    }
+
+    [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTINTERACT))]
+    private void ReceiveHouseObjectInteract(CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTINTERACT message) {
+        var wizard = GetActiveWizard();
+        var house = _house;
+        if (house is null || !house.TryFindByGid(message.ObjectGid, out var placed, out var subType)
+                || subType != HousingItems.MONSTER_ARENA_SUB_TYPE || !_promptedObjects.Contains(message.ObjectGid)) {
+            Logger.Warning("Character {CharId} interacted with house object {Gid}, which offers them nothing.",
+                Logger.Args(wizard.CharId, message.ObjectGid));
+
+            return;
+        }
+
+        var arena = Monstrodome.ArenaZone(placed.TemplateId);
+        if (string.IsNullOrEmpty(arena)) {
+            return;
+        }
+
+        // Back to where they stand, through the house's own way in (ZoneService teleports into a house zone so).
+        var player = GetActiveGameObject();
+        Monstrodome.SetReturn(wizard.CharId, wizard.Zone,
+            Util.GetCompactStringFromVector(player.m_location, player.m_orientation));
+        // Each Monstrodome placed has an arena of its own, even two of a kind: its instance is the item's.
+        var instanceOwner = Monstrodome.ArenaInstance(house.OwnerCharId, placed.ItemGid);
+        Logger.Information("{0} enters the Monstrodome {1} of {2}.",
+            Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), placed.ItemGid, house.OwnerCharId));
+        // The client's attach after the transfer lands in that arena, a visitor's too.
+        ZoneInstanceOwners.Assign(wizard.CharId, arena, instanceOwner);
+        TellOtherServices(new ZONE_102_PROTOCOL.MSG_ZONETRANSFER {
+            DestinationZone = arena,
+            DestinationLocation = "Start",
+            SendToClient = true,
+            IsPrivate = true,
+            OwnerCharId = instanceOwner,
+        });
     }
 
     private void SendBlobs(HouseState house) {
@@ -731,6 +1044,14 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
                 snapshot.Slots.Select(item => item?.ToBlobObject() ?? new HousingBlobObject())));
         } catch (InvalidOperationException exception) {
             Logger.Error("Could not build the {SubType} blob of lot {LotGid}: {Reason}", Logger.Args(subType, house.LotGid, exception.Message));
+        }
+    }
+
+    private void SendGardenBlob(HouseState house) {
+        try {
+            SendToSocket(GardenBlob.MessageFor(house.LotGid, house.Garden()));
+        } catch (InvalidOperationException exception) {
+            Logger.Error("Could not build the garden blob of lot {LotGid}: {Reason}", Logger.Args(house.LotGid, exception.Message));
         }
     }
 
@@ -774,7 +1095,7 @@ internal class HousingService(SessionActor sessionActor) : MessageService(sessio
         return [.. (request.m_blobRequestObjectList ?? [])
             .Where(entry => entry is not null && entry.m_packageNumber == 0)
             .Select(entry => (string) entry.m_subType)
-            .Where(subType => HousingItems.LiveSubTypes.Contains(subType))
+            .Where(subType => HousingItems.LiveSubTypes.Contains(subType) || subType == GardenBlob.SUB_TYPE)
             .Distinct()];
     }
 

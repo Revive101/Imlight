@@ -21,6 +21,7 @@ using Imcodec.IO;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
 using Imlight.CoreLib.Game.Bank;
+using Imlight.CoreLib.Game.Monstrology;
 using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Models.Player;
 
@@ -65,6 +66,7 @@ public static class WizardObjectLoader {
         SetAtticBehavior(clientObject, character);
         SetBadgeBehavior(clientObject, ref character);
         SetWishlistBehavior(clientObject, ref character);
+        SetMonsterMagicBehavior(clientObject, character);
 
         return clientObject;
     }
@@ -226,6 +228,15 @@ public static class WizardObjectLoader {
                 m_behaviorTemplateNameID = 0x174F46F4,
                 m_wishlistData = wishlistData
             });
+        }
+    }
+
+    /// <summary>
+    /// The Monstrology tome, in the player's MonsterMagicBehavior.
+    /// </summary>
+    public static void SetMonsterMagicBehavior(WizClientObject clientObject, Wizard character) {
+        if (CoreObjectFactory.FindBehaviorInstance<MonsterMagicBehavior>(clientObject, out var monsterMagic)) {
+            monsterMagic.m_monsterData = MonsterTome.Encode(character.MonsterTome);
         }
     }
 

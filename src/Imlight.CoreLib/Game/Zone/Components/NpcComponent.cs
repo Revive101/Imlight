@@ -150,6 +150,11 @@ internal sealed class NpcComponent : ZoneEntityComponent, IComponentFactory, ICl
     public override void OnPlayerMove(CoreObject playerObj, IActorRef playerActor, Wizard playerWizard) {
         // Check if the player is now in range of the object.
         if (IsInRadius(playerObj, Proximity) && !_playersInRange.Contains(playerActor)) {
+            // A boss's speech first: the player counts as in range on their first move after it.
+            if (IsMonster && World.PendingSpeeches.IsShowing(playerObj.m_globalID.Full)) {
+                return;
+            }
+
             // If the player is in range, trigger the enter events.
             OnProximityEnter(playerObj, playerActor, playerWizard);
             _playersInRange.Add(playerActor);
@@ -198,6 +203,36 @@ internal sealed class NpcComponent : ZoneEntityComponent, IComponentFactory, ICl
         Sender.Tell(new ZONE_102_PROTOCOL.MSG_QUERYNEARESTDUELTARGETRSP {
             CreatureActor = Entity.SelfRef,
             CreatureObject = Entity.ActiveGameObject,
+        });
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_QUERYTAGGEDDUELTARGET))]
+    private void ReceiveQueryTaggedDuelTarget(ZONE_102_PROTOCOL.MSG_QUERYTAGGEDDUELTARGET message) {
+        // Named by a fight's trigger: this creature starts it wherever it stands, aggro radius or not.
+        if (!IsMonster || IsDefeated) {
+            return;
+        }
+
+        Sender.Tell(new ZONE_102_PROTOCOL.MSG_QUERYNEARESTDUELTARGETRSP {
+            CreatureActor = Entity.SelfRef,
+            CreatureObject = Entity.ActiveGameObject,
+        });
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_PULLTAGGEDINTODUEL))]
+    private void ReceivePullTaggedIntoDuel(ZONE_102_PROTOCOL.MSG_PULLTAGGEDINTODUEL message) {
+        // Named by the fight a trigger started (a boss's minions): join it wherever this creature stands.
+        if (!IsMonster || IsDefeated || message.PlayerActor is null) {
+            return;
+        }
+
+        Entity.ZoneRef.Tell(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+            Messages = [new ZONE_102_PROTOCOL.MSG_JOINPLAYERSDUEL {
+                PlayerActor = message.PlayerActor,
+                CreatureActor = Entity.SelfRef,
+                CreatureObject = Entity.ActiveGameObject,
+            }],
+            Targets = ZoneBroadcastTarget.Sigils,
         });
     }
 

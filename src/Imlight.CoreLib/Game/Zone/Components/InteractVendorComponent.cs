@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System.Collections.Generic;
@@ -107,7 +107,8 @@ internal sealed class InteractVendorComponent(ZoneEntity entity) : ZoneEntityCom
         => [
             new EquipmentShopOption {
                 m_displayKey = DisplayKey,
-                m_iconKey = NpcIcon,
+                // The option's icon in an NPC's menu (the client's "Shopping", as a trainer's is "Training").
+                m_iconKey = WizBang.ToString(),
                 m_serviceName = ServiceName,
             }
         ];

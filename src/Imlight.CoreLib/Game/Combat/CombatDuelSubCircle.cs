@@ -150,6 +150,17 @@ public class CombatDuelSubCircle {
     private WizGameStats _resolverGameStats;
     internal readonly CombatDuelComponent _duelActor;
     internal Wizard _wizard;
+
+    /// <summary>
+    /// Monstrology Animus this player extracted this duel (by creature template) and the XP for it, kept if they win.
+    /// </summary>
+    internal Dictionary<uint, int> ExtractedAnimus { get; } = [];
+
+    /// <summary>
+    /// The part of it extracted in the round being played (the combat display shows only that).
+    /// </summary>
+    internal Dictionary<uint, int> RoundAnimus { get; } = [];
+    internal double ExtractedMonstrologyXp { get; set; }
     internal int _usedPipsForExperienceGain = 0;
 
     private readonly float _radius;
@@ -585,10 +596,16 @@ public class CombatDuelSubCircle {
         var temporarySpells = new List<CombatDeckSpellData>();
         var equippedDeckId = _wizard.EquipmentBehavior.SlotList
             .FirstOrDefault(s => s.SlotType == EquipmentSlotType.Deck)?.ItemId;
+        // Each excluded copy leaves one copy of its card out: the rest still go in.
+        var excludedLeft = new Dictionary<uint, int>();
         foreach (var tempSpell in _wizard.SpellbookBehavior.TemporarySpells) {
-            // Check if this item spell is excluded for the equipped deck.
-            if (equippedDeckId != null
-                && _wizard.SpellbookBehavior.IsItemSpellExcluded(equippedDeckId.Value, tempSpell.m_templateID)) {
+            if (equippedDeckId != null && !excludedLeft.ContainsKey(tempSpell.m_templateID)) {
+                excludedLeft[tempSpell.m_templateID]
+                    = _wizard.SpellbookBehavior.ExcludedItemSpellCount(equippedDeckId.Value, tempSpell.m_templateID);
+            }
+
+            if (excludedLeft.GetValueOrDefault(tempSpell.m_templateID) > 0) {
+                excludedLeft[tempSpell.m_templateID]--;
                 continue;
             }
 
@@ -606,6 +623,11 @@ public class CombatDuelSubCircle {
             }
         }
         allSpells.AddRange(temporarySpells);
+        var itemCards = temporarySpells.Sum(s => s.Quantity);
+        Logger.Debug("Slot {0} | Deck: {1} spells, {2} item cards of {3} ({4} excluded), {5} treasure cards",
+            Logger.Args(SlotIndex, allSpells.Count - temporarySpells.Count, itemCards,
+                _wizard.SpellbookBehavior.TemporarySpells.Count,
+                _wizard.SpellbookBehavior.TemporarySpells.Count - itemCards, vaultSpells.Count));
         _combatDeck = new CombatDeck(allSpells, vaultSpells, PLAYER_HAND_SIZE);
 
         CombatParticipant = new CombatParticipant {

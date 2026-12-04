@@ -33,6 +33,7 @@ namespace Imlight.CoreLib.Shared.Packets;
 public enum BadgeEventKind : byte {
     Award,
     Recheck,
+    Count,
 }
 
 public class CHARACTER_103_PROTOCOL : IServerProtocol {
@@ -434,7 +435,8 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
-    /// Sent to the BadgeService: award one badge, or recheck the auto-add badges against the character's state.
+    /// Sent to the BadgeService: award one badge, recheck the requirement badges against the character's state, or count
+    /// events toward the badges keyed to its adjective (a pet lent: "LendPet").
     /// </summary>
     public sealed class MSG_BADGEEVENT : IServerMessage {
 
@@ -447,6 +449,17 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
         /// The badge to award; only used by <see cref="BadgeEventKind.Award"/>.
         /// </summary>
         public uint BadgeId;
+
+        /// <summary>
+        /// The event's adjective; only used by <see cref="BadgeEventKind.Count"/>.
+        /// </summary>
+        public string Adjective;
+
+        /// <summary>
+        /// How many events to count (Animus collected: "CollectEssence"); 0 counts one. Only used by
+        /// <see cref="BadgeEventKind.Count"/>.
+        /// </summary>
+        public uint Amount;
 
     }
 
@@ -662,4 +675,49 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
         public ulong CharId;
 
     }
+
+    /// <summary>
+    /// Sent by InteractService to the housing service when a player interacts with an object that is not a zone entity:
+    /// a house object, which the client builds from a housing blob (a Monstrodome).
+    /// </summary>
+    public sealed class MSG_HOUSEOBJECTINTERACT : IServerMessage {
+
+        public byte MessageOrder { get; } = 74;
+        public byte ServiceID { get; } = 103;
+
+        public ulong ObjectGid;
+
+    }
+
+    /// <summary>
+    /// The housing service's timer: offers or withdraws the interaction of a house object the player is near.
+    /// </summary>
+    public sealed class MSG_HOUSEOBJECTPROMPTTICK : IServerMessage {
+
+        public byte MessageOrder { get; } = 75;
+        public byte ServiceID { get; } = 103;
+
+    }
+
+    /// <summary>
+    /// The housing service's garden timer: grows the plants of the house the player is in.
+    /// </summary>
+    public sealed class MSG_GARDENGROWTHTICK : IServerMessage {
+
+        public byte MessageOrder { get; } = 76;
+        public byte ServiceID { get; } = 103;
+
+    }
+
+    /// <summary>
+    /// The housing service's timer for the second half of a growth: the grown plants are added once the old stages have
+    /// faded out.
+    /// </summary>
+    public sealed class MSG_GARDENREGROWTICK : IServerMessage {
+
+        public byte MessageOrder { get; } = 77;
+        public byte ServiceID { get; } = 103;
+
+    }
+
 }

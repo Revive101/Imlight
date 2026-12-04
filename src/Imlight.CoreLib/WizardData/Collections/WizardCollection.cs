@@ -32,6 +32,7 @@ using Raven.Client.Exceptions;
 using Raven.Client.Documents.Linq;
 using Raven.Client.Documents.Session;
 using Imlight.CoreLib.Shared.Behaviors;
+using Imlight.CoreLib.Game.Pet;
 
 namespace Imlight.CoreLib.WizardData.Collections;
 
@@ -464,6 +465,19 @@ public static class WizardCollection {
     }
 
     /// <summary>
+    /// Updates the tutorial tips a wizard has been shown.
+    /// </summary>
+    public static bool UpdateCharacterTutorialTips(Wizard wizard) {
+        if (wizard is null) {
+            return false;
+        }
+
+        var tips = new List<uint>(wizard.TutorialTipsRead ?? []);
+
+        return UpdateCharacter(wizard.CharId, existingCharacter => existingCharacter.TutorialTipsRead = tips);
+    }
+
+    /// <summary>
     /// Updates the PvP ratings of a wizard.
     /// </summary>
     /// <param name="wizard">The wizard whose PvP rating records should be persisted.</param>
@@ -540,6 +554,12 @@ public static class WizardCollection {
             existingCharacter.RadialMenu2Data = wizard.RadialMenu2Data;
             existingCharacter.RadialMenu3Data = wizard.RadialMenu3Data;
         });
+    }
+
+    public static void UpdateCharacterMonsterTome(Wizard wizard) {
+        UpdateCharacter(wizard.CharId, character =>
+            character.MonsterTome = wizard.MonsterTome
+        );
     }
 
     public static void UpdateCharacterCSWishlist(Wizard wizard) {
@@ -701,6 +721,14 @@ public static class WizardCollection {
             .Where(i => wizard.InventoryBehavior.InventoryItemIds
             .Contains(i.m_globalID))
         ];
+
+        // A pet made without all of its template's behaviors leaves the client unable to read the character.
+        foreach (var item in items) {
+            if (PetFactory.CompleteBehaviors(item)) {
+                Logger.Information("Pet item {ItemId} (template {TemplateId}) of character {CharId} was completed with its template's behaviors.",
+                    Logger.Args(item.m_globalID, item.m_templateID, wizard.CharId));
+            }
+        }
 
         // The bank items are stored the same way, with their ids in the StorageBehavior.
         wizard.StorageBehavior ??= new ServerWizStorageBehavior();

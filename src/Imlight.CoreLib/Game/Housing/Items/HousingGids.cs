@@ -37,7 +37,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/15/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -87,6 +87,18 @@ internal static class HousingGids {
             }
         }
     }
+
+    /// <summary>
+    /// The id the client gives a house object it builds from a housing blob: <c>(u16 << 48) | (9 << 40) | gidId</c>,
+    /// the u16 being the game server's process id.
+    /// </summary>
+    internal static ulong ObjectGid(uint serverProcId, uint gidId)
+        => ((ulong) (serverProcId & 0xFFFF) << 48) | ((ulong) OBJECT_GID_TYPE << 40) | gidId;
+
+    /// <summary>
+    /// True for an id of the type the client gives house objects (<see cref="ObjectGid"/>).
+    /// </summary>
+    internal static bool IsObjectGid(ulong gid) => new GID(gid).MParts.Type == OBJECT_GID_TYPE;
 
     /// <summary>
     /// Finds the slot an object id names. The client builds the id as <c>(u16 &lt;&lt; 48) | (9 &lt;&lt; 40) | gidId</c>.

@@ -36,7 +36,7 @@
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/25/2026
  */
 
 using System;
@@ -81,6 +81,8 @@ internal sealed class HouseZoneIndex : RootSingleResourceSingleton<HouseZoneInde
 
         if (Interlocked.Exchange(ref s_privateZoneTestRegistered, 1) == 0) {
             ZoneInstanceOwners.RegisterPrivateZoneTest(IsHouseZone);
+            // A Monstrodome's arena is the owner's too: a shared copy (once loaded by a login inside it) held no echoes.
+            ZoneInstanceOwners.RegisterPrivateZoneTest(Items.Monstrodome.IsArenaZone);
             Logger.Information("Indexed {Count} house zones.", Logger.Args(Count));
         }
     }

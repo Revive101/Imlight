@@ -98,25 +98,42 @@ public sealed class ZoneTrigger(IActorRef zoneRef, Zone zone, Trigger trigger)
 
         // Evaluate requirements when present.
         if (needsRequirements) {
-            var requirementsMet = RequirementDispatcher.EvaluateRequirements(
-                requirements: TriggerData.m_requirements,
-                context: new ZoneRequirementContext(
-                    TriggerData.m_requirements,
-                    message.PlayerActor,
-                    message.PlayerGameObject,
-                    message.PlayerWizard,
-                    ZoneRef,
-                    TriggerData.m_triggerName
-                ) {
-                    ScriptState = Zone.ScriptState,
-                    EventAdjectives = message.Adjectives,
-                }
-            );
+            var context = new ZoneRequirementContext(
+                TriggerData.m_requirements,
+                message.PlayerActor,
+                message.PlayerGameObject,
+                message.PlayerWizard,
+                ZoneRef,
+                TriggerData.m_triggerName
+            ) {
+                ScriptState = Zone.ScriptState,
+                EventAdjectives = message.Adjectives,
+            };
+            var requirementsMet = RequirementDispatcher.EvaluateRequirements(TriggerData.m_requirements, context);
 
             if (!requirementsMet) {
+                if (!Logger.IsDebugEnabled) {
+                    return;
+                }
+
+                // Which requirements turned the player away (the list joins them with AND / OR, so not every one
+                // listed is needed); a tutorial stage check shows the stage the server has for the character.
+                var failed = TriggerData.m_requirements.m_requirements
+                    .Where(r => r is not null and not RequirementList
+                             && RequirementDispatcher.EvaluateIndividualRequirement(r, context) == r.m_applyNOT)
+                    .Select(r => r is ReqTutorialStage stage
+                        ? $"ReqTutorialStage {stage.m_tutorialName} (character's stage {message.PlayerWizard?.TutorialStage})"
+                        : r.GetType().Name);
+                Logger.Debug("Trigger {Trigger} in {Zone}: event {Event} did not fire for character {CharId}, its requirements are not met: {Failed}.",
+                    Logger.Args(TriggerData.m_triggerName, Zone.ZonePath, message.EventName, message.PlayerWizard?.CharId,
+                        string.Join(", ", failed)));
+
                 return;
             }
         }
+
+        Logger.Debug("Trigger {Trigger} in {Zone}: event {Event} fired.",
+            Logger.Args(TriggerData.m_triggerName, Zone.ZonePath, message.EventName));
 
         // Paired teleporter triggers share an event; the supervisor keeps only the first
         // ResTeleport, so the player is never raced between destinations.
@@ -128,6 +145,12 @@ public sealed class ZoneTrigger(IActorRef zoneRef, Zone zone, Trigger trigger)
         }
 
         results = WithoutNonLoopSelfPosts(results, TriggerData);
+
+        // A speech for the player holds off the duel of the creatures around them until it is over.
+        if (message.PlayerGameObject is not null && results?.m_results?.Any(r => r is ResActorDialog) == true) {
+            var waits = results.m_results.OfType<ResWait>().Sum(w => w.m_secondsToWait);
+            World.PendingSpeeches.Begin(message.PlayerGameObject.m_globalID.Full, waits);
+        }
 
         ResultDispatcher.ExecuteResults(Context, results, message.PlayerActor, message.PlayerGameObject,
                                        zoneActor: ZoneRef, triggerName: TriggerData.m_triggerName,

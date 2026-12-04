@@ -33,7 +33,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -43,9 +43,11 @@ using System.Linq;
 using Akka.Actor;
 using Imcodec.Cryptography;
 using Imcodec.MessageLayer.Generated;
+using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
 using Imlight.CoreLib.Game.Badges;
+using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Game.Requirements;
 using Imlight.CoreLib.Game.Requirements.Contexts;
 using Imlight.CoreLib.Game.Results;
@@ -106,11 +108,16 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
         var changes = message.Kind switch {
             BadgeEventKind.Award => new BadgeEngine(wizard, catalog).Execute(engine => engine.Award(message.BadgeId)),
             BadgeEventKind.Recheck => Recheck(wizard, catalog),
+            BadgeEventKind.Count => Count(wizard, catalog, catalog.GetCounterKeysForAdjective(message.Adjective).ToDictionary(key => key, _ => (ulong) Math.Max(message.Amount, 1))),
             _ => BadgeEngine.Changes.None
         };
 
         if (message.Kind == BadgeEventKind.Award) {
             WarnIfUnknown(wizard, catalog, message.BadgeId);
+            // A Monstrology rank badge makes the wizard that rank (its rank badges come back here, already held).
+            if (Monstrology.MonstrologyProgress.TryGetBadgeRank(message.BadgeId, out var monstrologyRank)) {
+                Monstrology.MonstrologyProgress.RaiseRank(SessionActor.ActorRef, wizard, monstrologyRank);
+            }
         }
 
         FinishChanges(wizard, changes, sendBatches: true);
@@ -128,23 +135,33 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
-        var kills = CountKills(catalog, message.MobTemplateIds);
-        if (kills.Count == 0) {
-            return;
-        }
-
         var wizard = GetActiveWizard();
         if (wizard is null) {
             return;
         }
 
-        var changes = new BadgeEngine(wizard, catalog).Execute(engine => {
-            foreach (var (counterKey, count) in kills) {
-                engine.Increment(counterKey, count);
-            }
-        });
+        var kills = CountKills(catalog, message.MobTemplateIds);
+        if (kills.Count > 0) {
+            FinishChanges(wizard, Count(wizard, catalog, kills), sendBatches: true);
+        }
+    }
 
-        FinishChanges(wizard, changes, sendBatches: true);
+    /// <summary>
+    /// Advances each counter by its amount. An event counts toward a badge only while the badge's requirements are
+    /// met (a weaving task's kills, for one).
+    /// </summary>
+    private BadgeEngine.Changes Count(Wizard wizard, BadgeCatalog catalog, Dictionary<string, ulong> counts) {
+        var counted = counts
+            .Where(count => catalog.GetFamily(count.Key).All(d => d.Requirements is null || MeetsRequirements(wizard, d)))
+            .ToList();
+
+        return counted.Count == 0
+            ? BadgeEngine.Changes.None
+            : new BadgeEngine(wizard, catalog).Execute(engine => {
+                foreach (var (counterKey, amount) in counted) {
+                    engine.Increment(counterKey, amount);
+                }
+            });
     }
 
     [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_SELECT_BADGE))]
@@ -289,6 +306,84 @@ internal class BadgeService(SessionActor sessionActor) : MessageService(sessionA
         var now = DateTimeOffset.UtcNow;
         state.AddNewBadge(new NewBadgeEntry { BadgeId = message.BadgeID, Time = (uint) now.ToUnixTimeSeconds() }, now);
         Persist(wizard);
+    }
+
+    [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGELOOT))]
+    private void ReceiveRequestBadgeLoot(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGELOOT message) {
+        // Clicking a badge with a reward asks for its loot; the client opens the badge's details (with the Claim
+        // button) only on this reply. Unanswered, the badge could not be clicked.
+        var catalog = BadgeCatalog.Current;
+        if (!catalog.IsReady || GetActiveWizard() is not { } wizard) {
+            return;
+        }
+
+        var lootList = catalog.TryGet(message.BadgeID, out var definition)
+            ? DropTableConverter.ToLootInfoList(PreviewRewardLoot(definition.RewardLootTable))
+            : DropTableConverter.CreateEmpty();
+        if (!new ObjectSerializer(Versionable: false).Serialize(lootList, PropertyFlags.Prop_Public, out var data)) {
+            Logger.Error("Failed to serialize the reward of badge {BadgeId} for character {CharId}.",
+                Logger.Args(message.BadgeID, wizard.CharId));
+
+            return;
+        }
+
+        SendToSocket(new WIZARD3_56_PROTOCOL.MSG_REQUESTBADGELOOT {
+            BadgeID = message.BadgeID,
+            Data = data,
+            OpenDetails = message.OpenDetails
+        });
+    }
+
+    [MessageHandler(typeof(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGEREWARD))]
+    private void ReceiveRequestBadgeReward(WIZARD3_56_PROTOCOL.MSG_REQUESTBADGEREWARD message) {
+        // The Claim button: a complete badge's reward is given once, and the client is told it was claimed.
+        var catalog = BadgeCatalog.Current;
+        if (!catalog.IsReady || GetActiveWizard() is not { } wizard) {
+            return;
+        }
+
+        var state = wizard.BadgeBehavior;
+        if (!catalog.TryGet(message.BadgeID, out var definition)
+            || !BadgeView.IsComplete(state, definition)
+            || state.ClaimedRewards.Contains(message.BadgeID)) {
+            Logger.Warning("{Wizard} asked for the reward of badge {BadgeId}, which is not complete or already claimed.",
+                Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), message.BadgeID));
+
+            return;
+        }
+
+        // A table SpiralDB lacks is left out (and logged once); the claim still counts.
+        var tables = string.IsNullOrWhiteSpace(definition.RewardLootTable)
+            ? []
+            : DropTableRoller.KeepKnownTables([definition.RewardLootTable]);
+        if (tables.Length > 0) {
+            var loot = DropTableRoller.Roll(tables, SessionActor.ActorRef, GetActiveGameObject(), wizard);
+            LootGranter.GrantAndDisplay(SessionActor.ActorRef, wizard, loot);
+        }
+
+        // Replaced, not changed in place: the zone service reads the list while this service writes.
+        state.ClaimedRewards = [.. state.ClaimedRewards, message.BadgeID];
+        Persist(wizard);
+
+        SendToSocket(new WIZARD3_56_PROTOCOL.MSG_REQUESTBADGEREWARD {
+            BadgeID = message.BadgeID,
+            Overcount = 0
+        });
+    }
+
+    // What the badge's details show as its reward: everything its loot table lists.
+    private static DropTableResult PreviewRewardLoot(string tableName) {
+        var preview = new DropTableResult { DropTableId = tableName ?? string.Empty };
+        if (string.IsNullOrWhiteSpace(tableName) || DropTableCollection.GetDropTable(tableName) is not { } table) {
+            return preview;
+        }
+
+        preview.GoldAmount = table.MaxGold;
+        preview.ExperienceAmount = table.ExperienceAmount;
+        preview.TrainingPoints = table.TrainingPoints;
+        preview.Items = [.. table.Items.Select(item => new DropItemResult { ItemId = item.ItemId, ItemName = item.ItemName, Quantity = 1 })];
+
+        return preview;
     }
 
     private void FinishChanges(Wizard wizard, BadgeEngine.Changes changes, bool sendBatches) {

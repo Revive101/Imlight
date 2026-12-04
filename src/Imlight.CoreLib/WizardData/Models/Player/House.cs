@@ -33,12 +33,13 @@
  *   the revision of the blob it touches forward. A subtype with no entry has not been sent. An old document's single revision is ignored.
  * - Item ids are never reused: NextItemId is the id of the next item placed.
  * - Decorators are the character ids of the friends the owner lets move the objects of the house.
+ * - Garden is the house's plants; their blob's revision is Revisions["Garden"].
  * 
  * TODO:
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/26/2026
  */
 
 using System;
@@ -60,6 +61,7 @@ public class House {
     public uint NextItemId { get; set; } = 1;
     public List<PlacedItem> Items { get; set; } = [];
     public List<ulong> Decorators { get; set; } = [];
+    public List<GardenPlot> Garden { get; set; } = [];
     public DateTime CreatedUtc { get; set; }
 
     /// <summary>

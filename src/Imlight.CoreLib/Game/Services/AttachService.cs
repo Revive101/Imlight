@@ -227,6 +227,7 @@ internal class AttachService(SessionActor sessionActor) : MessageService(session
 
         // Set the character's location and zone to the ones given in the message.
         _wizard.SetZone(zoneName, zoneDetails.ZoneDisplayName);
+        _wizard.ServerProcId = zoneDetails.DynamicZoneId;
         _wizard.SetPersistentLocation(zoneDetails.Location);
         _wizard.SetPersistentOrientation(zoneDetails.Orientation);
 

@@ -18,6 +18,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Serialization;
 using Imlight.CoreLib.Game.Spells;
 using Imlight.Common;
@@ -38,7 +39,9 @@ public class ServerWizSpellbookBehavior : ServerSpellbookBehavior {
     [JsonIgnore] public int MaxSpells { get; set; }
     [JsonIgnore] public int MaxTreasureCards { get; set; }
 
-    public Dictionary<ulong, HashSet<uint>> ExcludedItemSpellIds { get; set; } = [];
+    // One entry per excluded copy: an item can give several copies of a card, and the client excludes them one at a
+    // time (its message names only the card, so excluding two copies is two messages).
+    public Dictionary<ulong, List<uint>> ExcludedItemSpellIds { get; set; } = [];
 
     public void InitializeProperties(DeckBehaviorTemplate deckTemplate) {
         SetPropertiesFromDeckTemplate(deckTemplate);
@@ -150,7 +153,7 @@ public class ServerWizSpellbookBehavior : ServerSpellbookBehavior {
     }
 
     /// <summary>
-    /// Adds or removes a spell template ID from a deck item's exclusion list.
+    /// Excludes or includes again one copy of an item card in a deck item's exclusion list.
     /// </summary>
     /// <param name="deckId">The global ID of the deck item.</param>
     /// <param name="spellTemplateId">The spell template ID to exclude/include.</param>
@@ -165,7 +168,7 @@ public class ServerWizSpellbookBehavior : ServerSpellbookBehavior {
         }
         else {
             if (ExcludedItemSpellIds.TryGetValue(deckId, out var set)) {
-                set.Remove(spellTemplateId);
+                set.Remove(spellTemplateId);   // one copy
                 if (set.Count == 0) {
                     ExcludedItemSpellIds.Remove(deckId);
                 }
@@ -174,11 +177,10 @@ public class ServerWizSpellbookBehavior : ServerSpellbookBehavior {
     }
 
     /// <summary>
-    /// Returns true if the given spell template ID is excluded for the given deck item.
+    /// How many copies of an item card are excluded for the given deck item.
     /// </summary>
-    public bool IsItemSpellExcluded(ulong deckId, uint spellTemplateId) 
-        => ExcludedItemSpellIds.TryGetValue(deckId, out var set)
-            && set.Contains(spellTemplateId);
+    public int ExcludedItemSpellCount(ulong deckId, uint spellTemplateId)
+        => ExcludedItemSpellIds.TryGetValue(deckId, out var set) ? set.Count(id => id == spellTemplateId) : 0;
 
     public new ClientSpellbookBehavior GetClientBehaviorInstance() {
         var spellIdList = new List<SpellIDTracker>();

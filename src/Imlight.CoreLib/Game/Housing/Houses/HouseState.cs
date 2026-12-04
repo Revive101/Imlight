@@ -35,7 +35,8 @@
  * - A change that also moves an item to or from a backpack passes its own save, which writes both in one transaction.
  * - Stored items are never changed in place; an update replaces the item. A change names the item by its id,
  *   which survives a renumbering; the result carries the blob, slot and patch GID of the moment.
- * - The house has one live blob per kind (HousingItems.LiveSubTypes): plain objects, pets and mounts. The kind is not stored: it
+ * - The house has one live blob per kind (HousingItems.LiveSubTypes): plain objects, pets, mounts, Monstrodomes and gardening
+ *   sheds (the garden is a blob of its own: GardenBlob). The kind is not stored: it
  *   is derived from the item's template whenever the house is loaded. Each blob has its own base, revision and slot table:
  *   GID id = base + slot, and a removed item leaves a null slot, so the numbers in later patches stay valid. The tables are
  *   built, with new bases and revisions no client has seen, when the state is created, and a table again when it is full.
@@ -48,7 +49,7 @@
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -56,6 +57,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using Imcodec.ObjectProperty.TypeCache;
+using Imlight.CoreLib.Game.Gardening;
 using Imlight.CoreLib.Game.Housing.Items;
 using Imlight.CoreLib.Shared.Resources;
 using Imlight.CoreLib.WizardData.Collections;
@@ -98,6 +100,11 @@ internal readonly record struct HouseChange(HouseEdit Result, string SubType = n
 /// <param name="GidBase">The base the blob entries are numbered from.</param>
 /// <param name="LiveCount">The number of placed items in the blob, not counting removed slots.</param>
 /// <param name="Slots">The items in slot order; a removed slot is <c>null</c>.</param>
+/// <summary>
+/// A house's garden for building its blob: the revision, the proxy's GID base and the plants.
+/// </summary>
+internal readonly record struct GardenSnapshot(uint Revision, uint GidBase, IReadOnlyList<GardenPlot> Plots);
+
 internal readonly record struct HouseSnapshot(string SubType, uint Revision, uint GidBase, int LiveCount, IReadOnlyList<PlacedItem> Slots);
 
 /// <summary>
@@ -111,6 +118,8 @@ internal sealed class HouseState {
     private readonly House _house;
     private readonly HouseTemplateInfo _template;
     private readonly BlobSet<PlacedItem> _tables = new(item => item.Id, HousingItems.LiveSubTypes);
+    private uint _gardenGidBase;
+    private long _gardenSettlesAt;
 
     private HouseState(House house, HouseTemplateInfo template) {
         _house = house;
@@ -164,7 +173,7 @@ internal sealed class HouseState {
         var ordered = previousItems.OrderBy(item => item.Id).Select(item => WithCustom(house.OwnerCharId, item)).ToList();
         AddTextureHolder(house, ordered);
         var revisions = new Dictionary<string, uint>(previousRevisions);
-        foreach (var subType in HousingItems.LiveSubTypes) {
+        foreach (var subType in HousingItems.LiveSubTypes.Append(GardenBlob.SUB_TYPE)) {
             revisions[subType] = revisions.GetValueOrDefault(subType) + 1;
         }
 
@@ -182,6 +191,10 @@ internal sealed class HouseState {
         foreach (var group in ordered.GroupBy(SubTypeOf)) {
             state._tables.For(group.Key).Slots.AddRange(group);
         }
+
+        house.Garden ??= [];
+        var tables = state._tables;
+        state._gardenGidBase = HousingGids.NewBaseApart([.. HousingItems.LiveSubTypes.Select(subType => tables.For(subType).GidBase)]);
 
         return true;
     }
@@ -583,6 +596,282 @@ internal sealed class HouseState {
         var previous = _house.Decorators;
 
         return Persist(() => _house.Decorators = decorators, () => _house.Decorators = previous, null);
+    }
+
+    /// <summary>
+    /// Copies the garden for building its blob.
+    /// </summary>
+    internal GardenSnapshot Garden() {
+        lock (_lock) {
+            return new GardenSnapshot(Persistence.RevisionOf(_house.Revisions, GardenBlob.SUB_TYPE), _gardenGidBase, [.. _house.Garden]);
+        }
+    }
+
+    /// <summary>
+    /// Plants in the garden and stores it.
+    /// </summary>
+    /// <param name="plot">The new plant.</param>
+    /// <param name="maxPlants">How many plants the garden may hold.</param>
+    /// <param name="revision">The garden's new revision, which the client's patch carries.</param>
+    /// <param name="gidBase">The proxy's GID base.</param>
+    /// <returns><c>false</c> when a plant is already there, the garden is full, a growth is still being sent or it could not be stored.</returns>
+    internal bool TryPlant(GardenPlot plot, int maxPlants, out uint revision, out uint gidBase) {
+        lock (_lock) {
+            revision = 0;
+            gidBase = _gardenGidBase;
+            // Soil under the spot is not in the way: a plant grows on it.
+            if (plot.StageStart < _gardenSettlesAt || _house.Garden.Count >= maxPlants
+                || _house.Garden.Any(other => other.X == plot.X && other.Y == plot.Y && (other.Flags & GardenGrowth.SOIL_FLAG) == 0)) {
+                return false;
+            }
+
+            var bumped = 0u;
+            Action undoRevision = null;
+            var stored = Persist(() => {
+                _house.Garden.Add(plot);
+                undoRevision = Persistence.BumpRevision(_house.Revisions, GardenBlob.SUB_TYPE, out bumped);
+            }, () => {
+                _house.Garden.Remove(plot);
+                undoRevision();
+            }, null);
+            revision = bumped;
+
+            return stored;
+        }
+    }
+
+    /// <summary>
+    /// Changes every plant as time does (its growth, or a test's change), and stores the garden when a plant changed.
+    /// </summary>
+    /// <param name="change">One plant after the change, the same plant for none.</param>
+    /// <param name="now">The time, Unix seconds.</param>
+    /// <param name="settling">How long the patches take to send; the garden takes no planting until then, as a planting's
+    /// patch would come before the last of them and the client would drop it.</param>
+    /// <returns>The patches showing the change, numbered on from the garden's revision; none when nothing changed or the
+    /// garden could not be stored.</returns>
+    internal GardenBlob.GardenPatches ChangeGarden(Func<GardenPlot, GardenPlot> change, long now, long settling = 0) {
+        lock (_lock) {
+            var previous = _house.Garden;
+            var changed = previous.Select(change).ToList();
+            var changes = Enumerable.Range(0, changed.Count).Where(index => changed[index] != previous[index])
+                .Select(index => (previous[index], changed[index])).ToList();
+
+            return changes.Count == 0 ? GardenBlob.GardenPatches.None
+                : StoreGarden(changed, changes, now, settling, GardenBlob.GardenChangeKind.Growth);
+        }
+    }
+
+    /// <summary>
+    /// Changes the plant at a position and stores the garden.
+    /// </summary>
+    /// <param name="x">The plant's position as the client keeps it.</param>
+    /// <param name="y">The plant's position.</param>
+    /// <param name="change">The plant after the change, the same plant for none, or null to take it away.</param>
+    /// <param name="now">The time, Unix seconds.</param>
+    /// <param name="before">The plant before the change, or null when none is there.</param>
+    /// <param name="patches">The patches showing the change.</param>
+    /// <returns><c>false</c> when no plant is there, it did not change, a change is still being sent or the garden could not be stored.</returns>
+    internal bool TryChangePlant(float x, float y, Func<GardenPlot, GardenPlot> change, long now, out GardenPlot before, out GardenBlob.GardenPatches patches) {
+        lock (_lock) {
+            patches = GardenBlob.GardenPatches.None;
+            var index = _house.Garden.FindIndex(plot => plot.X == MathF.Round(x) && plot.Y == MathF.Round(y));
+            before = index < 0 ? null : _house.Garden[index];
+            if (before is null || now < _gardenSettlesAt) {
+                return false;
+            }
+
+            var after = change(before);
+            if (after == before) {
+                return false;
+            }
+
+            var changed = new List<GardenPlot>(_house.Garden);
+            if (after is null) {
+                changed.RemoveAt(index);
+            } else {
+                changed[index] = after;
+            }
+
+            patches = StoreGarden(changed, [(before, after)], now, 0, GardenBlob.GardenChangeKind.Harvest);
+
+            return patches.Count > 0;
+        }
+    }
+
+    /// <summary>
+    /// Lays soil (a soil spell) and stores the garden.
+    /// </summary>
+    /// <returns>The patch adding it; none when soil is already there or the garden could not be stored.</returns>
+    internal GardenBlob.GardenPatches TryAddSoil(GardenPlot soil, int maxPlants, long now) {
+        lock (_lock) {
+            if (now < _gardenSettlesAt || _house.Garden.Count >= maxPlants
+                || _house.Garden.Any(other => other.X == soil.X && other.Y == soil.Y)) {
+                return GardenBlob.GardenPatches.None;
+            }
+
+            return StoreGarden([.. _house.Garden, soil], [(null, soil)], now, 0, GardenBlob.GardenChangeKind.Spell);
+        }
+    }
+
+    /// <summary>
+    /// Takes away every soil with no plant on it (Plow All) and stores the garden.
+    /// </summary>
+    internal GardenBlob.GardenPatches PlowEmptySoil(long now) {
+        lock (_lock) {
+            if (now < _gardenSettlesAt) {
+                return GardenBlob.GardenPatches.None;
+            }
+
+            // A plant on a soil is near its spot: a small soil is kept 25 units back from where its plant is.
+            bool Planted(GardenPlot soil) => _house.Garden.Any(plant => (plant.Flags & GardenGrowth.SOIL_FLAG) == 0
+                && MathF.Abs(plant.X - soil.X) <= 30 && MathF.Abs(plant.Y - soil.Y) <= 30);
+            var empty = _house.Garden.Where(plot => (plot.Flags & GardenGrowth.SOIL_FLAG) != 0 && !Planted(plot)).ToList();
+
+            return empty.Count == 0 ? GardenBlob.GardenPatches.None
+                : StoreGarden([.. _house.Garden.Except(empty)], [.. empty.Select(soil => (soil, (GardenPlot) null))], now, 0,
+                    GardenBlob.GardenChangeKind.Spell);
+        }
+    }
+
+    /// <summary>
+    /// Changes the plants within a distance of a point and stores the garden.
+    /// </summary>
+    /// <param name="x">The point, as the client sent it.</param>
+    /// <param name="y">The point.</param>
+    /// <param name="radius">How far from the point a plant may be; 0 for the one nearest it, within <paramref name="reach"/>.</param>
+    /// <param name="reach">How far the nearest plant may be when the radius is 0.</param>
+    /// <param name="change">A plant after the change, the same plant for none, or null to take it away.</param>
+    /// <param name="now">The time, Unix seconds.</param>
+    /// <param name="soilToo">Whether soil is changed too (Plow), not only plants.</param>
+    /// <returns>The patches showing the change; none when no plant changed, a change is still being sent or the garden could not be stored.</returns>
+    internal GardenBlob.GardenPatches ChangePlantsNear(float x, float y, float radius, float reach, Func<GardenPlot, GardenPlot> change,
+                                                       long now, bool soilToo = false) {
+        lock (_lock) {
+            if (now < _gardenSettlesAt) {
+                return GardenBlob.GardenPatches.None;
+            }
+
+            var targets = TargetsNear(x, y, radius, reach, soilToo);
+            var changed = new List<GardenPlot>(_house.Garden);
+            var changes = new List<(GardenPlot, GardenPlot)>();
+            foreach (var index in targets) {
+                var after = change(changed[index]);
+                if (after != changed[index]) {
+                    changes.Add((changed[index], after));
+                    changed[index] = after;
+                }
+            }
+
+            return changes.Count == 0 ? GardenBlob.GardenPatches.None
+                : StoreGarden([.. changed.Where(plot => plot is not null)], changes, now, 0, GardenBlob.GardenChangeKind.Spell);
+        }
+    }
+
+    /// <summary>
+    /// Whether a spell aimed at a point has a plant to land on (or soil, for Plow), as ChangePlantsNear finds them; the
+    /// client shows its cross cursor when it has none.
+    /// </summary>
+    internal bool HasTargetNear(float x, float y, float radius, float reach, bool soilToo = false) {
+        lock (_lock) {
+            return TargetsNear(x, y, radius, reach, soilToo).Count > 0;
+        }
+    }
+
+    // The plants (and soil, with soilToo) a spell aimed at a point lands on: every one within the radius, or the nearest within
+    // reach for a radius of 0, a plant before soil (the client's own order: patch 2 takes the plant at a spot, else its
+    // soil). Called under the lock.
+    private List<int> TargetsNear(float x, float y, float radius, float reach, bool soilToo) {
+        float Distance(GardenPlot plot) => MathF.Sqrt((plot.X - x) * (plot.X - x) + (plot.Y - y) * (plot.Y - y));
+        bool IsSoil(int index) => (_house.Garden[index].Flags & GardenGrowth.SOIL_FLAG) != 0;
+        var candidates = Enumerable.Range(0, _house.Garden.Count).Where(index => soilToo || !IsSoil(index));
+
+        return radius > 0
+            ? candidates.Where(index => Distance(_house.Garden[index]) <= radius).ToList()
+            : candidates.Where(index => Distance(_house.Garden[index]) <= reach)
+                .OrderBy(index => IsSoil(index) ? 1 : 0).ThenBy(index => Distance(_house.Garden[index])).Take(1).ToList();
+    }
+
+    // Stores a changed garden, its revision moved past the patches that show the change. Called under the lock.
+    private GardenBlob.GardenPatches StoreGarden(List<GardenPlot> garden, List<(GardenPlot, GardenPlot)> changes, long now, long settling,
+                                                 GardenBlob.GardenChangeKind kind) {
+        var settlesAt = now + settling;
+        var previous = _house.Garden;
+        var hadRevision = _house.Revisions.TryGetValue(GardenBlob.SUB_TYPE, out var storedRevision);
+        var patches = GardenBlob.Plan(changes, Persistence.RevisionOf(_house.Revisions, GardenBlob.SUB_TYPE) + 1, _gardenGidBase, now, kind);
+        var stored = Persist(() => {
+            _house.Garden = garden;
+            _house.Revisions[GardenBlob.SUB_TYPE] = Persistence.RevisionOf(_house.Revisions, GardenBlob.SUB_TYPE) + (uint) patches.Count;
+        }, () => {
+            _house.Garden = previous;
+            if (hadRevision) {
+                _house.Revisions[GardenBlob.SUB_TYPE] = storedRevision;
+            } else {
+                _house.Revisions.Remove(GardenBlob.SUB_TYPE);
+            }
+        }, null);
+        if (!stored) {
+            return GardenBlob.GardenPatches.None;
+        }
+
+        if (patches.AfterFade.Count > 0 || patches.AfterLoad.Count > 0) {
+            _gardenSettlesAt = Math.Max(_gardenSettlesAt, settlesAt);
+        }
+
+        return patches;
+    }
+
+    /// <summary>
+    /// Moves every plant's stage start and harvest time back (not its needs), for testing growth and harvests, and moves the garden's
+    /// revision on: the client keeps its own copy of the plants' times (its hover bars), so the garden is sent again.
+    /// </summary>
+    /// <param name="seconds">How far back.</param>
+    /// <returns>The garden to send; null when it could not be stored.</returns>
+    internal GardenSnapshot? AgeGarden(long seconds) {
+        lock (_lock) {
+            var previous = _house.Garden;
+            // Needs are left: a jump of hours would bring them all at once, long overdue, and wilt the plants.
+            var aged = previous.Select(plot => plot with {
+                StageStart = plot.StageStart - seconds,
+                HarvestAt = plot.HarvestAt > 0 ? plot.HarvestAt - seconds : 0,
+            }).ToList();
+            Action undoRevision = null;
+            if (!Persist(() => {
+                    _house.Garden = aged;
+                    undoRevision = Persistence.BumpRevision(_house.Revisions, GardenBlob.SUB_TYPE, out _);
+                }, () => {
+                    _house.Garden = previous;
+                    undoRevision();
+                }, null)) {
+                return null;
+            }
+
+            return new GardenSnapshot(Persistence.RevisionOf(_house.Revisions, GardenBlob.SUB_TYPE), _gardenGidBase, [.. _house.Garden]);
+        }
+    }
+
+    /// <summary>
+    /// Brings every need a plant has, scheduled or shown, to a time (now, or earlier to make them overdue), for testing
+    /// needs: they show, or wilt the plant, on the next growth tick.
+    /// </summary>
+    /// <returns>The number of needs brought forward; 0 when none, or the garden could not be stored.</returns>
+    internal int BringNeedsDue(long at) {
+        lock (_lock) {
+            var previous = _house.Garden;
+            var count = 0;
+            var due = previous.Select(plot => {
+                for (var need = 0; need < GardenNeeds.COUNT; need++) {
+                    // A need already shown is moved back too: it is that much longer unmet, toward wilting.
+                    if (GardenNeeds.At(plot, need) > at) {
+                        plot = GardenNeeds.WithAt(plot, need, at);
+                        count++;
+                    }
+                }
+
+                return plot;
+            }).ToList();
+
+            return count > 0 && Persist(() => _house.Garden = due, () => _house.Garden = previous, null) ? count : 0;
+        }
     }
 
     private bool Persist(Action apply, Action undo, Func<House, bool> save)

@@ -40,6 +40,7 @@ using System;
 using Akka.Actor;
 using Imcodec.Cryptography;
 using Imcodec.MessageLayer.Generated;
+using Imcodec.Types;
 using Imlight.Common;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.Zone.Components;
@@ -74,7 +75,17 @@ internal class InteractService(SessionActor sessionActor) : MessageService(sessi
         var wizard = GetActiveWizard();
 
         // Search for the interaction object.
+        // A house object (a Monstrodome) is built by the client from a housing blob, so it is no zone entity: the zone is
+        // not asked, as it answers an id it has no entity for only after the query's 20 second wait, which holds the
+        // session for as long.
+        if (message is GAME_5_PROTOCOL.MSG_INTERACTOPTION && Housing.Items.HousingGids.IsObjectGid(getObjectId(message))) {
+            TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_HOUSEOBJECTINTERACT { ObjectGid = getObjectId(message) });
+
+            return;
+        }
+
         var npc = GetZoneObject(getObjectId(message));
+
         if (npc == null) {
             Logger.Warning("Character {CharId} interacted with NPC {NpcId}, which is not in the zone.",
                 Logger.Args(wizard.CharId, getObjectId(message)));

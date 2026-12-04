@@ -59,6 +59,10 @@ public class PatchServer : Server {
         = ConfigurationManager.Settings["Patch Server.PatchServerInternalTimeout"].AsUInt();
     private readonly string _patchServerInternalUrl
         = ConfigurationManager.Settings["Patch Server.PatchServerInternalUrl"];
+    private readonly ushort _fileProxyPort
+        = ConfigurationManager.Settings["Patch Server.PatchFileProxyPort"].AsUShort(12370);
+    private readonly string _publicHost
+        = ConfigurationManager.Settings["Game Server.GameServerIP"].AsString() is { Length: > 0 } ip ? ip : "127.0.0.1";
 
     public static IActorRef Instance { get; private set; }
     public static bool EndpointReached { get; set; }
@@ -298,13 +302,18 @@ public class PatchServer : Server {
             crc = Crc32.Calculate(0, ms.ToArray());
         }
 
+        // The client downloads game files through the proxy, which builds the wad headers the endpoint lacks
+        // (PatchFileProxyPort 0: straight from the endpoint).
+        var urlPrefix = _fileProxyPort == 0 ? null : PatchFileProxy.Start(_fileProxyPort, _publicHost,
+            _patchServerInternalUrl, $"V_{_revision}", _latestFileList, _userAgentValue);
+
         // Cache the `.bin` file properties into the instance record.
         _patchCacheProperties = new PatchCacheProperties {
             Version = 1,
             Name = LatestFileListNameBin,
             Url = $"{_patchServerWorkingUrl}/{LatestFileListNameBin}",
             Size = Convert.ToUInt32(latestBin.Length),
-            UrlPrefix = _patchServerWorkingUrl,
+            UrlPrefix = urlPrefix ?? _patchServerWorkingUrl,
             UrlSuffix = "",
             Crc = crc,
             FileTime = (uint) DateTimeOffset.UtcNow.ToUnixTimeSeconds()

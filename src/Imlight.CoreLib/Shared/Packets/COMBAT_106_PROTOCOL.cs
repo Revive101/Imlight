@@ -84,6 +84,10 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MessageOrder => 5;
         public byte ServiceID => 106;
 
+        // The creature leaves the duel alive (the players fled or lost, or the sigil had no slot for it):
+        // it is removed without dying, and its spawn point puts it out again.
+        public bool Survived;
+
     }
 
     public sealed class MSG_NEWROUND : IServerMessage {
@@ -117,6 +121,8 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MoveType;
         public byte SpellSelection;
         public uint SpellTarget;
+        // The client's target as sent: for an enchantment card, the hand index of the card it enchants.
+        public uint RawSpellTarget;
         public int TimeLeft;
 
     }
@@ -163,6 +169,12 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte MessageOrder => 15;
         public byte ServiceID => 106;
 
+        /// <summary>
+        /// The player left the duel by quitting the game: they log out where they are, not sent to the world hub,
+        /// whose zone change would cut the logout short.
+        /// </summary>
+        public bool LoggingOut;
+
     }
 
     public sealed class MSG_COMBATWIN : IServerMessage {
@@ -171,8 +183,19 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
         public byte ServiceID => 106;
 
         public int UsedPips;
-        public string[] MobAdjectives;
+        public string[][] AdjectivesPerDefeatedMob;
         public ulong[] MobTemplateIds;
+
+        /// <summary>
+        /// Monstrology Animus this player extracted (by creature template) and the XP for it.
+        /// </summary>
+        public Dictionary<uint, int> ExtractedAnimus;
+        public int MonstrologyXp;
+
+        /// <summary>
+        /// The creatures were a Monstrodome's echoes: the win pays their gold only.
+        /// </summary>
+        public bool EchoDuel;
 
         /// <summary>
         /// Character IDs of every player who fought in the duel, the winner included.
@@ -298,6 +321,19 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
 
         public IActorRef Actor;
         public uint School;
+
+    }
+
+    /// <summary>
+    /// A player asks to dismiss their summoned minion (the client's MSG_DISMISS_SUMMON, with a sub-circle).
+    /// </summary>
+    internal sealed class MSG_ACTORDISMISSSUMMON : IServerMessage {
+
+        public byte MessageOrder => 30;
+        public byte ServiceID => 106;
+
+        public IActorRef Actor;
+        public uint SubCircle;
 
     }
 

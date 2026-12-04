@@ -109,7 +109,12 @@ internal sealed class PathMovementComponent(ZoneEntity entity) : ZoneEntityCompo
         this._pauseDuration = pathBehavior.m_timeToPause;
         this._movementSpeed = pathMovementBehavior.m_movementSpeed;
         this._movementScale = pathMovementBehavior.m_movementScale;
-        this._currentChainDirection = pathBehavior.m_nPathDirection;
+        // The client data's direction is 1 (along the path, nearly every template) or -1 (against it).
+        this._currentChainDirection = pathBehavior.m_nPathDirection < 0 ? -1 : 1;
+
+        // Until it first moves, a creature faces the way it was spawned (its path node's direction). A creature
+        // that never moves, such as a boss on a one-node path, keeps that facing instead of direction 0.
+        this._segmentDirection = EncodeYaw(Entity.ActiveGameObject.m_orientation.Z);
 
         // Begin the creature spawn interval. Randomize the initial delay.
         // Remain stopped until the ZonePath can inform us of the path details.
@@ -320,10 +325,11 @@ internal sealed class PathMovementComponent(ZoneEntity entity) : ZoneEntityCompo
             return _nodes[nextIndex];
         }
 
-        // If the path type is loop, we move node1 -> node2 -> node3 -> node1 or reversed based on _pathDirection.
+        // If the path type is loop, we move node1 -> node2 -> node3 -> node1, or the other way round for a direction
+        // of -1 (1 is along the path).
         if (_pathType == PathType.PT_LOOP) {
             var currentIndex = _nodes.IndexOf(_currentNode);
-            var nextIndex = _pathDirection == 0 ? currentIndex + 1 : currentIndex - 1;
+            var nextIndex = _pathDirection < 0 ? currentIndex - 1 : currentIndex + 1;
 
             // If the next index is out of bounds, then we loop back to the start or end based on _pathDirection.
             if (nextIndex >= _nodes.Count) {
@@ -370,8 +376,13 @@ internal sealed class PathMovementComponent(ZoneEntity entity) : ZoneEntityCompo
             return stationaryDirection;
         }
 
-        var radians = (MathF.Atan2(-travelDelta.X, -travelDelta.Y) + MathF.Tau) % MathF.Tau;
-        var units = (int) MathF.Round(radians * DIRECTION_UNITS_PER_RADIAN);
+        return EncodeYaw(MathF.Atan2(-travelDelta.X, -travelDelta.Y));
+    }
+
+    private static byte EncodeYaw(float radians) {
+        // The wire direction runs clockwise from -Y, as a spawn's orientation (yaw) does.
+        var normalized = ((radians % MathF.Tau) + MathF.Tau) % MathF.Tau;
+        var units = (int) MathF.Round(normalized * DIRECTION_UNITS_PER_RADIAN);
 
         return (byte) Math.Min(units, DIRECTION_UNITS_MAXIMUM);
     }

@@ -33,11 +33,10 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/22/2026
  */
 
 using System.Collections.Concurrent;
-using Imcodec.Cryptography;
 using Imcodec.IO;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
@@ -68,11 +67,6 @@ internal static class HasBadgeRequirement {
         }
 
         string name = badgeName;
-        if (context is BadgeGate.GateContext && !BadgeCatalog.Current.IsEarnable(StringHash.Compute(name))) {
-            // The dispatcher flips the answer of a NOT requirement, so the answer that lets the sale through depends on it.
-            return !applyNot;
-        }
-
         if (!BadgeCatalog.Current.TryGetByName(name, out var definition)) {
             if (s_warnedNames.TryAdd(name, 0)) {
                 Logger.Warning("A requirement names badge {Badge}, which is not in the badge catalog, so it is never met.", Logger.Args(name));
