@@ -585,10 +585,16 @@ public class CombatDuelSubCircle {
         var temporarySpells = new List<CombatDeckSpellData>();
         var equippedDeckId = _wizard.EquipmentBehavior.SlotList
             .FirstOrDefault(s => s.SlotType == EquipmentSlotType.Deck)?.ItemId;
+        // Each excluded copy leaves one copy of its card out: the rest still go in.
+        var excludedLeft = new Dictionary<uint, int>();
         foreach (var tempSpell in _wizard.SpellbookBehavior.TemporarySpells) {
-            // Check if this item spell is excluded for the equipped deck.
-            if (equippedDeckId != null
-                && _wizard.SpellbookBehavior.IsItemSpellExcluded(equippedDeckId.Value, tempSpell.m_templateID)) {
+            if (equippedDeckId != null && !excludedLeft.ContainsKey(tempSpell.m_templateID)) {
+                excludedLeft[tempSpell.m_templateID]
+                    = _wizard.SpellbookBehavior.ExcludedItemSpellCount(equippedDeckId.Value, tempSpell.m_templateID);
+            }
+
+            if (excludedLeft.GetValueOrDefault(tempSpell.m_templateID) > 0) {
+                excludedLeft[tempSpell.m_templateID]--;
                 continue;
             }
 
@@ -606,6 +612,10 @@ public class CombatDuelSubCircle {
             }
         }
         allSpells.AddRange(temporarySpells);
+        Logger.Debug("Slot {0} | Deck: {1} spells, {2} item cards of {3} ({4} excluded), {5} treasure cards",
+            Logger.Args(SlotIndex, allSpells.Count - temporarySpells.Count, temporarySpells.Sum(s => s.Quantity),
+                _wizard.SpellbookBehavior.TemporarySpells.Count,
+                _wizard.SpellbookBehavior.TemporarySpells.Count - temporarySpells.Sum(s => s.Quantity), vaultSpells.Count));
         _combatDeck = new CombatDeck(allSpells, vaultSpells, PLAYER_HAND_SIZE);
 
         CombatParticipant = new CombatParticipant {

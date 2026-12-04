@@ -325,9 +325,14 @@ internal class EquipmentService(SessionActor sessionActor) : MessageService(sess
         var isPet = wizEquipmentBehavior.GetEquippedPetId() == itemId;
 
         if (!wizard.EquipmentToInventoryTransfer(itemId, out var removedEffects)) {
-            // If this fails, there is perhaps desync between the server and the client.
-            // Send a message to the client to assure them that the server does not have the item equipped.
-            SendUnequipItem(slotName, slot, itemId);
+            // Still equipped (a full backpack): the client is told so, and why. Not equipped at all: the client is
+            // out of step, and is told the server has it unequipped.
+            if (wizEquipmentBehavior.HasItemEquipped(itemId)) {
+                InformGameClient("Your backpack is full. Make room to unequip this item.");
+            }
+            else {
+                SendUnequipItem(slotName, slot, itemId);
+            }
 
             Logger.Warning("Character {Wizard} could not unequip item {ItemId}.",
                 Logger.Args(wizard.PlayerNameBehavior.GetWizardName(), itemId));

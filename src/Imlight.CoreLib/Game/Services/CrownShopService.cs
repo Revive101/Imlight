@@ -49,10 +49,12 @@ using Imcodec.Types;
 using Imlight.Common;
 using Imlight.CoreLib.Game.CrownShop;
 using Imlight.CoreLib.Game.Elixirs;
+using Imlight.CoreLib.Game.Housing.Houses;
 using Imlight.CoreLib.Game.Effects;
 using Imlight.CoreLib.Game.Packs;
 using Imlight.CoreLib.Game.Pet;
 using Imlight.CoreLib.Game.Results;
+using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.Shared.Resources;
@@ -433,6 +435,9 @@ internal class CrownShopService(SessionActor sessionActor) : MessageService(sess
                 }
                 return 0;
 
+            case WizItemTemplate when HouseTemplates.TryGet((uint) message.Item, out _):
+                return TryGrantHouse(wizard, (uint) message.Item);
+
             case WizItemTemplate wizItemTemplate:
                 return TryGrantWizItem(wizard, message, wizItemTemplate);
 
@@ -447,12 +452,9 @@ internal class CrownShopService(SessionActor sessionActor) : MessageService(sess
             return s_errorInvFull;
         }
 
-        ClientReagentItem reagentObj = null;
-        for (var i = 0; i < count; i++) {
-            if (!wizard.AddReagent(reagentTemplateId, out reagentObj)) {
-                Logger.Warning("Could not add reagent {0} to inventory.", Logger.Args(reagentTemplateId));
-                return s_errorInvFull;
-            }
+        if (wizard.AddReagents(reagentTemplateId, count, out var reagentObj) < count) {
+            Logger.Warning("Could not add reagent {0} to inventory.", Logger.Args(reagentTemplateId));
+            return s_errorInvFull;
         }
 
         if (reagentObj is null || !s_coreObjectSerializer.Serialize(reagentObj, ReagentPropertyFlags, out var serializedReagentObj)) {
@@ -513,6 +515,33 @@ internal class CrownShopService(SessionActor sessionActor) : MessageService(sess
             GlobalID = wizard.GameObjectID,
             ItemID = snackObj.m_globalID,
             Quantity = snackObj.m_quantity
+        });
+
+        return 0;
+    }
+
+    // A house is issued with its lot, and its structure when it has one, as a vendor's is: added as a plain item it
+    // had no lot until the next zone change, and Home said the house was not available.
+    private int TryGrantHouse(Wizard wizard, uint templateId) {
+        var grant = HouseDeeds.Issue(wizard, templateId);
+        foreach (var created in grant.Created) {
+            ItemSync.SendAdded(SessionActor.ActorRef, wizard, created);
+        }
+
+        if (!grant.Succeeded) {
+            return grant.Failure == HouseGrantFailure.BackpackFull ? s_errorInvFull : s_errorPurchase;
+        }
+
+        // Issuing a house the character already holds creates nothing, so nothing was bought.
+        var deed = grant.Created.FirstOrDefault(created => ItemHelper.GetTemplateId(created) == templateId);
+        if (deed is null) {
+            return s_errorOneCastle;
+        }
+
+        SendToSocket(new WIZARD2_53_PROTOCOL.MSG_ITEMACQUISITION {
+            ItemGlobalID = deed.m_globalID,
+            ItemLocation = 1,
+            ItemTemplateID = templateId
         });
 
         return 0;

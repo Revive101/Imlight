@@ -118,6 +118,8 @@ public class Wizard {
     public ServerQuestBehavior QuestBehavior { get; set; }
     public ServerBadgeBehavior BadgeBehavior { get; set; } = new();
     public ServerPvPEloBehavior PvPEloBehavior { get; set; } = new();
+    /// <summary>The tutorial tips the client has shown this wizard (TipData ids), so it does not show them again.</summary>
+    public List<uint> TutorialTipsRead { get; set; } = [];
 
     [JsonIgnore] public Account Account;
     // Holds character data before attachment and is replaced by the initialized player object.
@@ -153,7 +155,21 @@ public class Wizard {
     [JsonIgnore] internal DynamodSet DynamodSet { get; set; }
     [JsonIgnore] internal bool IsInCombatGrace { get; set; }
     [JsonIgnore] internal bool IsInDuel { get; set; }
-    [JsonIgnore] public int TutorialStage { get; set; }
+    /// <summary>
+    /// The intro tutorial's stage, as the client reports it. Kept in the quest registry so it is saved: the
+    /// client resumes the tutorial at the stage it is sent on entering a tutorial zone, and the tower door
+    /// checks it (ReqTutorialStage), so it must survive zone changes, relogs and restarts.
+    /// </summary>
+    [JsonIgnore] public int TutorialStage {
+        get => (int) (QuestBehavior?.GetRegistryValue(TUTORIAL_STAGE_ENTRY) ?? 0);
+        set {
+            if (TutorialStage != value) {
+                SetRegistryValue(TUTORIAL_STAGE_ENTRY, (ulong) Math.Max(value, 0));
+            }
+        }
+    }
+
+    private const string TUTORIAL_STAGE_ENTRY = "Tutorial_Intro_Stage";
 
     /// <summary>
     /// Tracks the current emote state of the player during this session.
@@ -432,6 +448,13 @@ public class Wizard {
         WizardCollection.UpdateCharacterGameStats(this);
     }
 
+    public void UpdateCantripXP(int cantripXP) {
+        GameStats.m_cantripXP = cantripXP;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
     public void UpdateCantripLevel(byte newCantripLevel) {
         GameStats.m_cantripLevel = newCantripLevel;
 
@@ -691,6 +714,15 @@ public class Wizard {
         var template = ItemHelper.GetItemTemplate(item);
         var slot = ItemHelper.GetItemSlot(template);
 
+        // The backpack must have room before the item leaves its slot: an item taken off with nowhere to go was in
+        // neither list, and the next save lost it.
+        if (!InventoryBehavior.HasInventorySpace(1)) {
+            Logger.Information("{Wizard} could not unequip item {ItemId}: their backpack is full.",
+                Logger.Args(PlayerNameBehavior.GetWizardName(), itemId));
+
+            return false;
+        }
+
         // Remove the item from the equipment.
         var unequipResult = EquipmentBehavior.UnequipItem(itemId);
         if (!unequipResult) {
@@ -703,7 +735,9 @@ public class Wizard {
         // Add the item to the inventory.
         var invAddResult = InventoryBehavior.AddItem(item);
         if (!invAddResult) {
-            Logger.Warning("Item {ItemId} was unequipped from {Wizard}, but their inventory already holds it.",
+            // Back into its slot, so it is never in neither list.
+            EquipmentBehavior.EquipItem(item, slot.SlotType);
+            Logger.Warning("Item {ItemId} could not go into the backpack of {Wizard}, so it stays equipped.",
                 Logger.Args(itemId, PlayerNameBehavior.GetWizardName()));
 
             return false;
@@ -979,17 +1013,43 @@ public class Wizard {
         return true;
     }
 
-    public bool AddReagent(ulong reagentTemplateId, out ClientReagentItem reagentObj) {
-        if (AlchemyBehavior.HasReageant(reagentTemplateId)) {
-            reagentObj = AlchemyBehavior.GetReagent(reagentTemplateId);
-        }
-        else {
-            reagentObj = (ClientReagentItem) CoreObjectFactory.FinalizeCoreObject(reagentTemplateId);
-            reagentObj.m_characterId = (GID) CharId;
-            reagentObj.m_quantity = 1;
+    public bool AddReagent(ulong reagentTemplateId, out ClientReagentItem reagentObj)
+        => AddReagents(reagentTemplateId, 1, out reagentObj) > 0;
+
+    /// <summary>
+    /// Adds units of a reagent to the reagent bag at once, as many as its stack has room for, with one save of the
+    /// stack. Gives the stack, and how many units were added.
+    /// </summary>
+    public int AddReagents(ulong reagentTemplateId, int count, out ClientReagentItem reagentObj) {
+        reagentObj = AlchemyBehavior.GetReagent(reagentTemplateId);
+        var adding = Math.Min(count, AlchemyBehavior.ReagentRoom(reagentTemplateId));
+        if (adding <= 0) {
+            return 0;
         }
 
-        return AddReagent(reagentObj);
+        if (reagentObj is null) {
+            reagentObj = CoreObjectFactory.FinalizeCoreObject(reagentTemplateId) as ClientReagentItem;
+            if (reagentObj is null) {
+                Logger.Warning("Reagent {TemplateId} for {Wizard} could not be created, so it was not added to their reagent bag.",
+                    Logger.Args(reagentTemplateId, PlayerNameBehavior.GetWizardName()));
+
+                return 0;
+            }
+
+            reagentObj.m_characterId = (GID) CharId;
+            reagentObj.m_quantity = adding;
+            if (!AlchemyBehavior.AddReagent(reagentObj)) {
+                return 0;
+            }
+        } else {
+            reagentObj.m_quantity += adding;
+        }
+
+        // Persistent save.
+        WizardReagentCollection.SaveReagentStack(reagentObj);
+        WizardCollection.UpdateCharacterItems(this);
+
+        return adding;
     }
 
     public bool AddReagent(ClientReagentItem reagent) {
@@ -1018,8 +1078,8 @@ public class Wizard {
         return true;
     }
 
-    public bool RemoveReagent(ulong globalId, out ClientReagentItem reagent) {
-        if (!AlchemyBehavior.RemoveReagent(globalId, out reagent)) {
+    public bool RemoveReagent(ulong globalId, out ClientReagentItem reagent, int count = 1) {
+        if (!AlchemyBehavior.RemoveReagent(globalId, out reagent, count)) {
             Logger.Warning("Could not remove reagent {ItemId} from the reagent bag of {Wizard}.",
                 Logger.Args(globalId, PlayerNameBehavior.GetWizardName()));
 
@@ -2150,8 +2210,9 @@ public class Wizard {
                 continue;
             }
 
-            // Remove completed quests.
-            if (QuestBehavior.HasCompletedQuest(quest.QuestName)) {
+            // Remove completed quests. A dungeon quest is run again and again, its "Complete" entry counting the runs,
+            // so a run underway is kept (dropping it gave the quest out afresh on every floor of the second run).
+            if (QuestBehavior.HasCompletedQuest(quest.QuestName) && !DungeonQuestIndex.IsDungeonQuest(quest.QuestName)) {
                 QuestBehavior.CurrentQuestInstances.Remove(quest);
                 QuestInstanceCollection.RemoveQuestInstance(CharId, quest.QuestName);
 

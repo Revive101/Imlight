@@ -464,6 +464,19 @@ public static class WizardCollection {
     }
 
     /// <summary>
+    /// Updates the tutorial tips a wizard has been shown.
+    /// </summary>
+    public static bool UpdateCharacterTutorialTips(Wizard wizard) {
+        if (wizard is null) {
+            return false;
+        }
+
+        var tips = new List<uint>(wizard.TutorialTipsRead ?? []);
+
+        return UpdateCharacter(wizard.CharId, existingCharacter => existingCharacter.TutorialTipsRead = tips);
+    }
+
+    /// <summary>
     /// Updates the PvP ratings of a wizard.
     /// </summary>
     /// <param name="wizard">The wizard whose PvP rating records should be persisted.</param>

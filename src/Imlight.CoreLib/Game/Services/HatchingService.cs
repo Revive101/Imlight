@@ -81,6 +81,8 @@ internal class HatchingService(SessionActor sessionActor) : MessageService(sessi
     private const string READY_TICKED_VALUE = "1";
     private const string HATCH_CHOICE_COMMAND = "Hatch:Hatch";
     private const string LEND_CHOICE_COMMAND = "Lend:Lend";
+    // The count event of a pet lent, as the client's lending badges name it (PetLending-01: "Lend 10 pets").
+    private const string LEND_PET_BADGE_EVENT = "LendPet";
 
     private const string WAITING_FOR_PARTNER_OUTCOME = "Hatch:Wait";
     private const string BOTH_HATCH_OUTCOME = "Hatch:Hatch";
@@ -479,6 +481,7 @@ internal class HatchingService(SessionActor sessionActor) : MessageService(sessi
         _room.Done = true;
         wizard.PetOwnerBehavior.CountLend();
         WizardCollection.UpdateCharacterPetOwnerBehavior(wizard);
+        TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Count, Adjective = LEND_PET_BADGE_EVENT });
 
         // The client never says its pop-up was closed, so the lender goes back on a timer.
         SendToSocket(new PET_9_PROTOCOL.MSG_LENTPET());

@@ -38,6 +38,19 @@ public sealed class InstanceQuestProgress {
     }
 
     /// <summary>
+    /// Forgets what the instance did for these quests, so a dungeon built again runs them from the start.
+    /// </summary>
+    public void Forget(IEnumerable<string> questNames) {
+        lock (_lock) {
+            foreach (var questName in questNames) {
+                _completedQuests.Remove(questName);
+                _completedGoals.Remove(questName);
+                _claims.RemoveWhere(c => c.Split('|') is [_, var q, _] && string.Equals(q, questName, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+    }
+
+    /// <summary>
     /// Records a quest step and returns whether it is the first time the instance saw it.
     /// </summary>
     public bool TryClaimStep(InstanceQuestClaimKind kind, string questName, string goalName) {

@@ -41,7 +41,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/09/2026
  */
 
 using System;
@@ -241,13 +241,28 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
                 AddParticipant(creature, suspect);
             }
             else {
-                // Delete the creature.
-                var deleteMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH();
+                // No slot for the creature: remove it, alive, so its spawn point can put it out again.
+                var deleteMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH { Survived = true };
                 suspect.Tell(deleteMsg);
             }
         }
         else if (!IsInRadius(creature, _combatSigilObjectInfo.m_radius) && _entitiesInRange.Contains(suspect)) {
             _entitiesInRange.Remove(suspect);
+        }
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_JOINPLAYERSDUEL))]
+    private void ReceiveJoinPlayersDuel(ZONE_102_PROTOCOL.MSG_JOINPLAYERSDUEL message) {
+        // A creature the fight's trigger names (a boss's minion) joins the fight its player is in, wherever it stands.
+        if (!_isActive || IsPvPDuel || message.CreatureActor is null || message.CreatureObject is null) {
+            return;
+        }
+
+        // The trigger names who fights, so the sigil's enemy count for one player (two here) does not hold them out:
+        // only the four monster circles do. Chester and both his minions fight a lone wizard.
+        var playerIsHere = SubCircles.Any(x => x is not null && x.Occupied && x.ParticipantActor == message.PlayerActor);
+        if (playerIsHere && !IsParticipant(message.CreatureActor) && GetAvailableSubCircleTeamCreature() is not null) {
+            AddParticipant(message.CreatureObject, message.CreatureActor);
         }
     }
 
@@ -520,6 +535,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
 
         var moveType = (CombatMoveType) message.MoveType;
+        Logger.Debug("Duel {0} | Slot {1} | Combat move {2} ({3}), card {4}, target {5}",
+            Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, message.MoveType, moveType, message.SpellSelection,
+                message.SpellTarget));
 
         switch (moveType) {
             case CombatMoveType.Discard:
@@ -528,6 +546,12 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             case CombatMoveType.Pass:
                 HandlePassMove(caster);
                 break;
+            case CombatMoveType.Attack when IsEnchantmentCard(caster.GetSpellFromLastHand(message.SpellSelection)):
+                // An enchantment card "cast on a spell": its target is the hand index of the card it enchants, and
+                // the round's move is still to come.
+                HandleEnchantMove(caster, message.SpellSelection, message.RawSpellTarget);
+
+                return;
             case CombatMoveType.Attack:
                 HandleAttackMove(caster, message.SpellSelection, message.SpellTarget);
                 break;
@@ -656,26 +680,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         _pvp?.MarkDisconnected(Sender);
 
-        // Handle this as if it were the flee action.
-        HandleFleeAction(subCircle);
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT))]
-    private void ReceiveQueryLogout(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT message) {
-        if (!_isActive) {
-            return;
-        }
-
-        // Find the sub circle that the client was in and remove them from the duel.
-        var subCircle = SubCircles.FirstOrDefault(x => x.ParticipantActor == Sender);
-        if (subCircle is null) {
-            return;
-        }
-
-        _pvp?.MarkDisconnected(Sender);
-
-        // Handle this as if it were the flee action.
-        HandleFleeAction(subCircle);
+        // The player confirmed the logout (only asking leaves them in the fight, as saying no must): they flee, but
+        // their session is closing, so no trip to the hub.
+        HandleFleeAction(subCircle, loggingOut: true);
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_DEFERREDMINIONSUMMON))]
@@ -1567,6 +1574,40 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         SendCurrentCombatHand(caster);
     }
 
+    /// <summary>
+    /// True for an enchantment card: every effect of it targets a spell (kSpell), such as Monstrology's Extract cards.
+    /// </summary>
+    private static bool IsEnchantmentCard(Spell spell)
+        => spell is not null
+        && CoreObjectFactory.GetCoreTemplate(spell.m_templateID) is SpellTemplate { m_effects.Count: > 0 } template
+        && template.m_effects.All(effect => effect.m_effectTarget == kEffectTarget.kSpell);
+
+    /// <summary>
+    /// Enchants a card in the hand with an enchantment card: the enchantment card is spent, the card it enchants
+    /// carries it (Spell.m_enchantment), and the hand is sent again. It is not the round's move.
+    /// </summary>
+    private void HandleEnchantMove(CombatDuelSubCircle caster, int enchantmentSelection, uint targetSelection) {
+        var enchantment = caster.GetSpellFromLastHand((byte) enchantmentSelection);
+        var target = targetSelection <= byte.MaxValue ? caster.GetSpellFromLastHand((byte) targetSelection) : null;
+        if (enchantment is null || target is null || ReferenceEquals(target, enchantment) || target.m_enchantment != 0
+                || IsEnchantmentCard(target)) {
+            Logger.Warning("Duel {0} | Slot {1} | Enchantment from hand slot {2} onto slot {3} was refused.",
+                Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, enchantmentSelection, targetSelection));
+            SendCurrentCombatHand(caster);
+
+            return;
+        }
+
+        Imlight.CoreLib.Game.Combat.CombatResolver.SpendCard(caster, enchantment);
+        target.m_enchantment = enchantment.m_templateID;
+        target.m_enchantmentSpellIsItemCard = enchantment.m_itemCard;
+        target.m_enchantedThisCombat = true;
+
+        Logger.Debug("Duel {0} | Slot {1} | Enchanted {2} with {3}",
+            Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, target.m_templateID, enchantment.m_templateID));
+        SendCurrentCombatHand(caster);
+    }
+
     private void HandlePassMove(CombatDuelSubCircle caster) {
         // If the participant passes, we don't need to know what spell they were casting.
         CombatResolver.AddCombatMove(CombatMoveType.Pass, caster, null, null);
@@ -1623,7 +1664,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
     }
 
-    private void HandleFleeAction(CombatDuelSubCircle caster) {
+    private void HandleFleeAction(CombatDuelSubCircle caster, bool loggingOut = false) {
         if (!_isActive) {
             return;
         }
@@ -1648,7 +1689,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
 
         // Inform the client that they've been removed from this duel.
-        var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT();
+        var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT { LoggingOut = loggingOut };
         actor.Tell(defeatMsg);
 
         caster.RemoveParticipant();
@@ -1757,9 +1798,6 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         // The duel has ended. Inform the clients of the result.
         var playersWin = AliveAndInDuelCreatureCount <= 0;
         var creaturesWin = AliveAndInDuelPlayerCount <= 0;
-
-        // A queued tutorial card grant must not leak into the next duel on this sigil.
-        _tutorialDirector.OnDuelEnded();
 
         RemovePlayersFromDuel();
 
@@ -1927,7 +1965,6 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         Duel.m_duelPhase = kDuelPhase.kPhase_Victory;
         SendCombatPhase((byte) Duel.m_duelPhase);
 
-        var adjectivesOfDefeatedMobs = new List<string>();
         var adjectivesPerDefeatedMob = new List<List<string>>();
         var templateIdsOfDefeatedMobs = new List<ulong>();
         EnactActionOnSubCircles(circle => {
@@ -1943,7 +1980,6 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
                 }
 
                 var mobAdjectives = gameObjectTemplate.m_adjectiveList;
-                adjectivesOfDefeatedMobs.AddRange(mobAdjectives.Select(a => (string)a));
                 adjectivesPerDefeatedMob.Add([.. mobAdjectives]);
                 templateIdsOfDefeatedMobs.Add(gameObjectTemplate.m_templateID);
             }
@@ -1967,7 +2003,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
             var victoryMsg = new COMBAT_106_PROTOCOL.MSG_COMBATWIN() {
                 UsedPips = circle._usedPipsForExperienceGain,
-                MobAdjectives = [.. adjectivesOfDefeatedMobs],
+                AdjectivesPerDefeatedMob = [.. adjectivesPerDefeatedMob.Select(adjectives => adjectives.ToArray())],
                 MobTemplateIds = [.. templateIdsOfDefeatedMobs],
                 AllyCharIds = [.. allyCharIds],
             };
@@ -2006,9 +2042,12 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     private void CreatureWin() {
         Logger.Debug("Duel {0} | Duel ended. Creatures win.", Logger.Args(Duel.m_duelID.Full));
 
-        // Send combat death to all creatures anyways. This will get rid of their game object.
-        var deathMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEATH();
-        EnactActionOnSubCircles(circle => circle.ParticipantActor.Tell(deathMsg));
+        // Send combat death to all creatures anyways. This will get rid of their game object. The ones still
+        // standing won: they are not defeated, so their spawn points put them out again (an instance does
+        // not otherwise repopulate a spawn point that lost a creature).
+        EnactActionOnSubCircles(circle => circle.ParticipantActor.Tell(new COMBAT_106_PROTOCOL.MSG_COMBATDEATH {
+            Survived = !circle.IsHumanPlayer && circle.IsAlive,
+        }));
 
         // Inform each player that they've been defeated.
         var defeatMsg = new COMBAT_106_PROTOCOL.MSG_COMBATDEFEAT();

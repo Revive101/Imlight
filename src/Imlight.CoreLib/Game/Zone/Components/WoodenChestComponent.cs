@@ -21,7 +21,8 @@
  * 
  * PURPOSE:
  * This component handles the interaction logic for wooden chests in the game.
- * The gold value is randomly generated between 10 and 100.
+ * The chest gives 10 to 100 gold, and rolls the drop tables its template's NpcDropTable names (a world's wooden chest
+ * treasure cards, for one), all granted through LootGranter and shown in the chest's loot window.
  * 
  * USAGE EXAMPLE:
  * 
@@ -34,7 +35,7 @@
  * 
  * Created by: Phill
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 11/24/2026
  */
 
 using System;
@@ -47,6 +48,7 @@ using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imcodec.Types;
 using Imlight.Common;
+using Imlight.CoreLib.Game.DropTables;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.Zone.Core;
 using Imlight.CoreLib.Shared.Networking;
@@ -58,8 +60,14 @@ namespace Imlight.CoreLib.Game.Zone.Components;
 internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityComponent(entity), IServiceComponent, IComponentFactory, IWithTimers {
 
     private const int ANIMATION_TIME = 1;
+    private const int MIN_GOLD = 10;
+    private const int MAX_GOLD = 100;
 
-    private static readonly uint[] s_treasureChestTemplateIDs = [1233729, 77825, 77884, 77826, 77827, 1562742, 77823, 470099];
+    // Wooden chests whose names are not "<World>-Chest-Common-NNN": Marleybone's MB_BB_Chest1, the raids' and
+    // Mirage's MR-Chest-Wood.
+    private static readonly uint[] s_treasureChestTemplateIDs = [77884, 1562742, 1397134];
+    private static readonly System.Text.RegularExpressions.Regex s_woodenChestName =
+        new(@"^[A-Za-z0-9]+-Chest(Underwater)?-Common-\d+$", System.Text.RegularExpressions.RegexOptions.Compiled);
     private static readonly uint s_openSoundTemplateID = 1374674914;
     private readonly TimeSpan _chestOpenAnimationTimeSpan = TimeSpan.FromSeconds(ANIMATION_TIME);
 
@@ -80,11 +88,13 @@ internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityCompon
         => template is GameObjectTemplate goTemplate && IsTreasureChest(goTemplate);
 
     /// <summary>
-    /// True for the wooden treasure chest templates this component owns. The client opens an object at once only
-    /// when it offers exactly one option, so no other press-X component may attach to these.
+    /// True for the wooden treasure chest templates this component owns: every world's "<World>-Chest-Common-NNN"
+    /// (and "-ChestUnderwater-Common-"), and the others listed. The client opens an object at once only when it offers
+    /// exactly one option, so no other press-X component may attach to these.
     /// </summary>
     internal static bool IsTreasureChest(GameObjectTemplate template)
-        => s_treasureChestTemplateIDs.Contains(template.m_templateID);
+        => s_treasureChestTemplateIDs.Contains(template.m_templateID)
+        || s_woodenChestName.IsMatch((string) template.m_objectName ?? "");
 
     public IEnumerable<ServiceOptionBase> GetServiceOptions(Wizard _)
         => [new InteractableOption { m_serviceName = ServiceName }];
@@ -96,10 +106,13 @@ internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityCompon
 
         _hasInteracted = true;
 
-        var goldAmount = Random.Shared.Next(10, 101);
+        // The template's own drop tables (none: gold only), and the chest's gold on top.
+        var tables = ChestLootRoller.ResolveTableNames([], Entity.ActiveGameObject.m_templateID, playerCharacter.Zone);
+        var rolled = ChestLootRoller.Roll(tables, playerActor, playerObject, playerCharacter);
+        rolled.GoldAmount += Random.Shared.Next(MIN_GOLD, MAX_GOLD + 1);
 
-        SendLoot(playerActor, goldAmount);
-        UpdateGold(playerActor, playerCharacter, goldAmount);
+        var granted = LootGranter.Grant(playerActor, playerCharacter, rolled);
+        SendLoot(playerActor, DropTableConverter.ToLootInfoList(granted));
         PlaySound(playerActor);
         TriggerChestAnimation();
 
@@ -130,18 +143,7 @@ internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityCompon
         }
     }
 
-    private void SendLoot(IActorRef playerActor, int goldAmount) {
-        var lootInfoList = new LootInfoList {
-            m_loot = [],
-            m_goldInfo = new GoldLootInfo {
-                m_goldAmount = goldAmount,
-                m_lootType = LOOT_TYPE.LOOT_TYPE_GOLD,
-            },
-            m_lootRarityList = new LootRarityList {
-                m_loot = []
-            }
-        };
-
+    private void SendLoot(IActorRef playerActor, LootInfoList lootInfoList) {
         var serializer = new ObjectSerializer(
             false,
             Behaviors: SerializerFlags.None
@@ -159,16 +161,6 @@ internal sealed class WoodenChestComponent(ZoneEntity entity) : ZoneEntityCompon
         };
 
         playerActor.Tell(loot);
-    }
-
-    private static void UpdateGold(IActorRef playerActor, Wizard playerCharacter, int goldAmount) {
-        var updateGold = new WIZARD_12_PROTOCOL.MSG_UPDATEGOLD {
-            Gold = goldAmount,
-            MaxGold = playerCharacter.GameStats.m_baseGoldPouch
-        };
-
-        playerActor.Tell(updateGold);
-        playerCharacter.AddGold(goldAmount);
     }
 
     private static void PlaySound(IActorRef playerActor) {

@@ -37,6 +37,7 @@
  * Last Updated: 3/18/2025
  */
 
+using System.Collections.Generic;
 using System.Linq;
 using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
@@ -82,6 +83,12 @@ internal class WorldHubZones : RootSingleResourceSingleton<WorldHubZones>, IMemo
 
         return s_worldHubZoneMap.m_hubZoneMapping.FirstOrDefault(hubMap => hubMap.m_world == worldName);
     }
+
+    /// <summary>
+    /// Every world with a hub zone, in the order the client's hub zone list gives them.
+    /// </summary>
+    internal static IEnumerable<string> Worlds
+        => s_worldHubZoneMap?.m_hubZoneMapping.Select(hubMap => (string) hubMap.m_world) ?? [];
 
     public void DisposeStream() => Stream.Dispose();
 

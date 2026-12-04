@@ -60,7 +60,7 @@ internal sealed class ResMinigameHandler : BaseResultHandler<ResMinigame> {
         var chestGame = new ChestGameContext(
             ChestRef: context.GetSourceRef(),
             ChestTemplateId: chestTemplateId,
-            LootTables: ChestLootRoller.ResolveTableNames(Result.m_lootTables, chestTemplateId),
+            LootTables: ChestLootRoller.ResolveTableNames(Result.m_lootTables, chestTemplateId, wizard.Zone),
             SuccessScore: Result.m_successScore,
             CharId: wizard.CharId,
             MinigameName: minigameName,

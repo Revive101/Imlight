@@ -72,6 +72,9 @@ internal sealed class InteractVendorComponent(ZoneEntity entity) : ZoneEntityCom
     private string _shopTitle;
     private int _shopType = 0;
     private bool _csrTestShop = false;
+    // The shop window the client opens, as the vendor's template names it: the equipment window (0) does not list
+    // reagents (2), housing goods (3) or pet snacks (6).
+    private int _furnitureShop;
 
     public static bool ShouldAttachToEntity(CoreTemplate template)
         // Attach if the template is an NPC and has an inventory in Dragon database,
@@ -100,6 +103,7 @@ internal sealed class InteractVendorComponent(ZoneEntity entity) : ZoneEntityCom
             }
             _shopType = shoppingBehavior.m_shopType;
             _csrTestShop = shoppingBehavior.m_CSRTestShop;
+            _furnitureShop = shoppingBehavior.m_furnitureShop;
         }
     }
 
@@ -131,6 +135,7 @@ internal sealed class InteractVendorComponent(ZoneEntity entity) : ZoneEntityCom
             m_shopType = _shopType,
             // todo: figure this out for QA
             m_CSRTestShop = _csrTestShop,
+            m_furnitureShop = _furnitureShop,
         };
 
         // Serialize the offerings and send them to the player.

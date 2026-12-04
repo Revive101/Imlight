@@ -71,7 +71,6 @@ internal sealed class TutorialDuelDirector {
 
     private readonly CombatDuelComponent _duel;
     private readonly bool _isActive;
-    private uint[] _pendingHandGrant;
 
     internal TutorialDuelDirector(CombatDuelComponent duel, string zonePath) {
         _duel = duel;
@@ -110,7 +109,6 @@ internal sealed class TutorialDuelDirector {
             return;
         }
 
-        FlushPendingGrant();
         ScriptEnemyMoves();
     }
 
@@ -124,9 +122,6 @@ internal sealed class TutorialDuelDirector {
         // so this is idempotent with the planning-begin pass).
         ScriptEnemyMoves();
     }
-
-    internal void OnDuelEnded()
-        => _pendingHandGrant = null;
 
     internal void ReceiveRebuildDuelHand(IActorRef sender, TUTORIAL_108_PROTOCOL.MSG_TUTORIALREBUILDDUELHAND message) {
         if (!_isActive || message.SpellIdsToGrant is null || message.SpellIdsToGrant.Length == 0) {
@@ -145,10 +140,12 @@ internal sealed class TutorialDuelDirector {
             return;
         }
 
-        // Player grants that land mid-execution are queued to the next planning phase so the card does not
-        // flash during the current cast; creature grants apply now (the round script reads them at planning).
+        // Player grants that land mid-execution are dropped: the round script grants the same cards again at
+        // planning, so queueing them put each card in the hand twice. Creature grants apply now (the round
+        // script reads them at planning).
         if (message.RecipientTemplateId == 1 && _duel.Duel.m_duelPhase != kDuelPhase.kPhase_Planning) {
-            _pendingHandGrant = [.. _pendingHandGrant, .. message.SpellIdsToGrant];
+            Logger.Debug("Duel {0} | Tutorial hand grant during execution dropped; the round grants it again at planning.",
+                Logger.Args(_duel.Duel.m_duelID.Full));
 
             return;
         }
@@ -248,21 +245,6 @@ internal sealed class TutorialDuelDirector {
                 _duel.CombatResolver.AddCombatMove(CombatMoveType.Pass, enemy, null, null);
             }
         }
-    }
-
-    private void FlushPendingGrant() {
-        if (_pendingHandGrant is not { Length: > 0 }) {
-            return;
-        }
-
-        // Reveal at the start of this planning phase, not the instant the client fired the goal: mid-execution
-        // an instant reveal would flash next round's card during the cast.
-        var pendingPlayer = GetPlayerSubCircle();
-        if (pendingPlayer is not null) {
-            pendingPlayer.AddSpellsToHand(_pendingHandGrant);
-            _duel.SendCurrentCombatHand(pendingPlayer);
-        }
-        _pendingHandGrant = null;
     }
 
     private CombatDuelSubCircle GetPlayerSubCircle()

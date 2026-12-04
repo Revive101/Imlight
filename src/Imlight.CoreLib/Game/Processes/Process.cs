@@ -99,7 +99,11 @@ internal abstract class Process : ReceiveProtocolDispatcher, IWithTimers {
         }
     }
 
-    protected void KillProcess() {
+    /// <summary>
+    /// Ends the process, telling its supervisor, its participants and <paramref name="requester"/> (by default the
+    /// sender of the message being handled: a timer's has none, so it names the player it ends the process for).
+    /// </summary>
+    protected void KillProcess(IActorRef requester = null) {
         // Inform the supervisor that the process has been killed.
         var supervisor = Context.Parent;
         var killedMsg = new PROCESS_107_PROTOCOL.MSG_PROCESS_KILLED {
@@ -108,7 +112,7 @@ internal abstract class Process : ReceiveProtocolDispatcher, IWithTimers {
         supervisor.Tell(killedMsg);
 
         // Inform the participants that the process has been killed.
-        Sender.Tell(killedMsg);
+        (requester ?? Sender).Tell(killedMsg);
         foreach (var participant in Participants) {
             participant.Tell(killedMsg);
         }

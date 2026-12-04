@@ -33,11 +33,12 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/02/2026
  */
 
 using Akka.Actor;
 using Imcodec.CoreObject;
+using Imlight.CoreLib.Game.Spells;
 using Imlight.CoreLib.Shared.Resources;
 using Imcodec.Cryptography;
 using Imcodec.MessageLayer.Generated;
@@ -50,6 +51,7 @@ using Imlight.CoreLib.Game.Madlibs;
 using Imlight.CoreLib.Game.Requirements;
 using Imlight.CoreLib.Game.Requirements.Contexts;
 using Imlight.CoreLib.Game.Results;
+using Imlight.CoreLib.Game.World;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.WizardData.Collections;
@@ -67,6 +69,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     private const string QUEST_COMPLETED_ENTRY = "Complete";
     private const string GOAL_COMPLETE_EVENT_PREFIX = "GoalComplete_";
     private const string GOAL_COMPLETION_DIALOG_TAG = "Completion";
+    private const string GoalHyperlinkDialogTag = "Hyperlink";
+    private const string GOAL_REVIEW_DIALOG_TAG = "Review";
     private const string DIALOG_ENTRY_EVENT_COMPLETION = "ENTRY";
 
     private const float FIRST_RUN_XP_SCALE = 1f;
@@ -85,7 +89,10 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     }
 
     private static readonly TimeSpan PENDING_GOAL_DIALOG_TIMEOUT = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan PERSONA_TRANSITION_DELAY = TimeSpan.FromMilliseconds(1500);
+    // A dungeon's own quest is of type "Encounter": the client's quest page shows its sigil (imgEncounter,
+    // GUI/QuestButtons/Quest_Instance.dds) when WizQuestData.m_type is the string ID of that name.
+    private static readonly uint s_encounterQuestType = StringHash.Compute("Encounter");
+    private static readonly TimeSpan PERSONA_TRANSITION_DELAY = TimeSpan.Zero;
 
     private readonly List<QuestTemplate> _cachedQuestOffers = [];
     private readonly List<QuestTemplate> _cachedQuestTemplates = [];
@@ -102,7 +109,29 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         IActorRef TransitionTarget, IServerMessage TransitionMessage);
 
     private readonly List<PendingGoalCompletion> _pendingGoalCompletions = [];
+
+    /// <summary>
+    /// The NPC's next offer after a hand-in, waiting for the quest's "Complete" dialog to close: sent now, it
+    /// would cut that dialog off. Every dialog the client shows ends in one close (MSG_COMPLETEDIALOG), so it
+    /// waits for as many closes as dialogs are still open.
+    /// </summary>
+    private sealed record WaitingTransition(IActorRef Target, IServerMessage Message) {
+        public int ClosesLeft { get; set; }
+    }
+
+    private WaitingTransition _waitingTransition;
+    private bool _questCompletionDialogShown;
     private bool _clientReportsPersonaCompletion;
+
+    /// <summary>
+    /// The results of a completed goal that wait for its completion dialog to close: what puts something on the
+    /// player's screen or sets off the zone's triggers (MSG_COMPLETEDIALOG). Kisai's duel posts the event of the
+    /// tournament ranking, which must follow Benedict's words after the duel, not cover them.
+    /// </summary>
+    private sealed record ResultsAfterDialog(ulong QuestId, ulong GoalId, ResultList Results, string QuestName,
+        string GoalName, bool SkipWorldEffects);
+
+    private readonly List<ResultsAfterDialog> _resultsAfterDialog = [];
 
     protected static Props Props(SessionActor parentActor)
         => Akka.Actor.Props.Create(() => new QuestService(parentActor));
@@ -172,6 +201,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         var wizard = GetActiveWizard();
         RemoveDungeonQuestsOutsideZone(wizard);
+        TutorialService.CompleteTutorialIntroIfDone(wizard);   // the tutorial used to leave it active
 
         foreach (var qInstance in wizard.QuestBehavior.CurrentQuestInstances) {
             var qTemplate = QuestTemplateCollection.GetQuestByName(qInstance.QuestName);
@@ -192,6 +222,10 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             }
         }
     }
+
+    [MessageHandler(typeof(SERVICE_101_PROTOCOL.MSG_DUNGEONRESET))]
+    private void ReceiveDungeonReset(SERVICE_101_PROTOCOL.MSG_DUNGEONRESET message)
+        => RemoveDungeonQuestsOutsideZone(GetActiveWizard());
 
     [MessageHandler(typeof(SERVICE_101_PROTOCOL.MSG_ATTACHCOMPLETE))]
     private void ReceivePostAttach(SERVICE_101_PROTOCOL.MSG_ATTACHCOMPLETE message) {
@@ -241,7 +275,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         // Live sends a persona goal's completion dialog first and completes the goal only when the client
         // reports the dialog closed (MSG_COMPLETEDIALOG). Show it now and finish the goal from there.
-        if (FindDialogue(gTemplate.m_dialogList, GOAL_COMPLETION_DIALOG_TAG) is not null) {
+        if (FindGoalCompletionDialogue(gTemplate) is not null) {
             if (_pendingGoalCompletions.Any(p => p.QuestId == questId && p.GoalId == goalId)) {
                 Logger.Debug("Character {CharId} asked again to complete goal {GoalId} of quest {QuestId} while its completion dialog is open; ignoring.",
                     Logger.Args(wizard.CharId, goalId, questId));
@@ -276,7 +310,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
-        FinishPendingGoalCompletion(pending);
+        // The client sends the dialog's close (MSG_COMPLETEDIALOG) right after this.
+        FinishPendingGoalCompletion(pending, closeStillComing: true);
     }
 
     [MessageHandler(typeof(WIZARD_12_PROTOCOL.MSG_COMPLETEDIALOG))]
@@ -286,6 +321,19 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         // for a client that has not shown it reports persona completions itself.
         string completionType = message.CompletionType;
         if (string.Equals(completionType, DIALOG_ENTRY_EVENT_COMPLETION, StringComparison.OrdinalIgnoreCase)) {
+            return;
+        }
+
+        if (_waitingTransition is { } waitingTransition && --waitingTransition.ClosesLeft <= 0) {
+            _waitingTransition = null;
+            Context.System.Scheduler.ScheduleTellOnce(PERSONA_TRANSITION_DELAY,
+                waitingTransition.Target, waitingTransition.Message, Self);
+        }
+
+        // Dialogs close in the order they were shown; a goal's completion dialog is shown when it completes.
+        if (_resultsAfterDialog.Count > 0) {
+            RunResultsAfterDialog(_resultsAfterDialog[0]);
+
             return;
         }
 
@@ -300,6 +348,15 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
     [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_GOALDIALOGTIMEOUT))]
     private void ReceiveGoalDialogTimeout(CHARACTER_103_PROTOCOL.MSG_GOALDIALOGTIMEOUT message) {
+        if (_resultsAfterDialog.FirstOrDefault(r => r.QuestId == message.QuestID && r.GoalId == message.GoalID)
+            is { } waiting) {
+            Logger.Warning("The client did not close the completion dialog of goal {GoalId} of quest {QuestId} within {Timeout}, so the results waiting for it run anyway.",
+                Logger.Args(message.GoalID, message.QuestID, PENDING_GOAL_DIALOG_TIMEOUT));
+            RunResultsAfterDialog(waiting);
+
+            return;
+        }
+
         var pending = _pendingGoalCompletions
             .FirstOrDefault(p => p.QuestId == message.QuestID && p.GoalId == message.GoalID);
         if (pending is null) {
@@ -313,7 +370,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         FinishPendingGoalCompletion(pending);
     }
 
-    private void FinishPendingGoalCompletion(PendingGoalCompletion pending) {
+    private void FinishPendingGoalCompletion(PendingGoalCompletion pending, bool closeStillComing = false) {
         _pendingGoalCompletions.Remove(pending);
         Timers.Cancel(PendingGoalTimerKey(pending.QuestId, pending.GoalId));
 
@@ -342,7 +399,17 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         // The dialog was already shown when the player talked to the NPC.
         CompleteGoal(qInstance, gTemplate, showCompletionDialogue: false);
-        StartPersonaTransition(pending.TransitionTarget, pending.TransitionMessage);
+        StartPersonaTransition(pending.TransitionTarget, pending.TransitionMessage, closeStillComing);
+    }
+
+    protected override void OnPreDispose() {
+        // The player left before closing a completion dialog (a zone change opens a new session): what waited for
+        // it still runs, so a zone event such as a dungeon gate's is not lost with the session.
+        foreach (var waiting in _resultsAfterDialog.ToList()) {
+            RunResultsAfterDialog(waiting);
+        }
+
+        base.OnPreDispose();
     }
 
     private void DropPendingGoalCompletions(string reason) {
@@ -354,10 +421,21 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
 
         _pendingGoalCompletions.Clear();
+        _waitingTransition = null;
     }
 
-    private void StartPersonaTransition(IActorRef target, IServerMessage transitionMessage) {
+    /// <param name="closeStillComing">The goal's completion dialog has ended but its close has not arrived yet.</param>
+    private void StartPersonaTransition(IActorRef target, IServerMessage transitionMessage, bool closeStillComing = false) {
+        var questDialogShown = _questCompletionDialogShown;
+        _questCompletionDialogShown = false;
         if (target is null || transitionMessage is null) {
+            return;
+        }
+
+        // The quest's "Complete" dialog is on screen: the offer follows when it closes.
+        if (questDialogShown) {
+            _waitingTransition = new WaitingTransition(target, transitionMessage) { ClosesLeft = closeStillComing ? 2 : 1 };
+
             return;
         }
 
@@ -367,6 +445,51 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
     private static string PendingGoalTimerKey(ulong questId, ulong goalId)
         => $"goal-dialog-{questId}-{goalId}";
+
+    private static string ResultsAfterDialogTimerKey(ulong questId, ulong goalId)
+        => $"goal-results-after-dialog-{questId}-{goalId}";
+
+    /// <summary>
+    /// A goal's completion results, split into those that run with the goal and those that wait for its
+    /// completion dialog to close (a GUI page, a zone event, an object hidden or creature despawned), or null when
+    /// none wait.
+    /// </summary>
+    private static (ResultList Now, ResultList AfterDialog) SplitResultsAfterDialog(ResultList results) {
+        var all = results?.m_results;
+        if (all is null || !all.Any(WaitsForDialog)) {
+            return (results, null);
+        }
+
+        return (results with { m_results = [.. all.Where(r => !WaitsForDialog(r))] },
+                results with { m_results = [.. all.Where(WaitsForDialog)] });
+    }
+
+    // An object or creature the goal takes away goes once its dialog closes, so a speaker does not vanish while
+    // still talking: a boss who appears when its duel is won leaves after its words. An object put in another state
+    // (a portal closing) changes then too, where the player can watch it rather than behind the dialog. One it shows
+    // or spawns appears at once.
+    private static bool WaitsForDialog(Result result)
+        => result is ResPostEvent or ResShowGUI or ResDespawn
+        || result is ResAddDynaMod { m_bShowsObject: false } mod && !ShowsObject(mod);
+
+    private static bool ShowsObject(ResAddDynaMod mod)
+        => "On".Equals(mod.m_dynaModState, StringComparison.OrdinalIgnoreCase);
+
+    private void RunResultsAfterDialog(ResultsAfterDialog waiting) {
+        _resultsAfterDialog.Remove(waiting);
+        Timers.Cancel(ResultsAfterDialogTimerKey(waiting.QuestId, waiting.GoalId));
+
+        ResultDispatcher.ExecuteResults(
+            actorContext: Context,
+            results: waiting.Results,
+            playerRef: SessionActor.ActorRef,
+            playerObj: GetActiveGameObject(),
+            zoneActor: SessionActor.GetZoneActor(),
+            questName: waiting.QuestName,
+            goalName: waiting.GoalName,
+            skipWorldEffects: waiting.SkipWorldEffects
+        );
+    }
 
     [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_COMPLETEUSAGEGOAL))]
     private void ReceiveCompleteScavengeGoal(CHARACTER_103_PROTOCOL.MSG_COMPLETEUSAGEGOAL message) {
@@ -381,7 +504,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         wizard.IncrementQuestGoal(qInstance.QuestName, gTemplate.m_goalName);
 
-        var goalMax = gTemplate.m_tallyCounter?.m_count ?? 1;
+        var goalMax = Math.Max(GoalTotals.Of(gTemplate), 1);
         if (gInstance.CurrentProgress >= goalMax) {
             CompleteGoal(qInstance, gTemplate, showCompletionDialogue: !message.SuppressCompletionDialog);
 
@@ -482,6 +605,80 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
 
         // Remove it from the cached offers now that it's accepted.
         _cachedQuestOffers.RemoveAll(q => q.m_questName == quest.m_questName);
+    }
+
+    [MessageHandler(typeof(WIZARD_12_PROTOCOL.MSG_REQUESTQUESTDIALOG))]
+    private void ReceiveRequestQuestDialog(WIZARD_12_PROTOCOL.MSG_REQUESTQUESTDIALOG message) {
+        // The quest log's review button: the client names the quest by the hash of its name, and is sent the
+        // conversation in which the quest was offered ("Prep"), followed by that of each goal finished so far
+        // (its "Review" lines, then "Completion"), in the order the quest gives its goals.
+        var wizard = GetActiveWizard();
+        var qInstance = wizard.QuestBehavior.CurrentQuestInstances
+            .FirstOrDefault(q => q is not null && StringHash.Compute(q.QuestName) == message.QuestNameID);
+        var qTemplate = qInstance is null ? null : GetQuestTemplate(qInstance.QuestName);
+        var prep = FindDialogue(qTemplate?.m_dialogList, "Prep");
+        var finished = qTemplate is null ? [] : GoalsInPlayOrder(qTemplate)
+            .Where(g => qInstance.IsGoalCompleted(g.m_goalName))
+            // A goal's Review lines (never shown in play: what its zone said meanwhile, such as a boss's words
+            // before its duel), then the lines it completed with.
+            .SelectMany(g => new[] {
+                FindDialogue(g.m_dialogList, GOAL_REVIEW_DIALOG_TAG),
+                FindDialogue(g.m_dialogList, GOAL_COMPLETION_DIALOG_TAG),
+            })
+            .Where(dialog => dialog?.m_dialogEntries is { Count: > 0 })
+            .ToList();
+
+        // A quest no one offers (a dungeon's, which its instance grants) has no offer dialog: its review is the
+        // conversation of its goals finished so far.
+        var first = prep ?? finished.FirstOrDefault();
+        if (first is null) {
+            Logger.Warning("Character {CharId} asked to review the dialog of quest {QuestNameID}, which {Reason}.",
+                Logger.Args(wizard.CharId, message.QuestNameID,
+                    qInstance is null ? "is none of their active quests" : $"('{qInstance.QuestName}') has no dialog yet"));
+
+            return;
+        }
+
+        var review = first with {
+            m_dialogEntries = [.. prep?.m_dialogEntries ?? [], .. finished.SelectMany(dialog => dialog.m_dialogEntries)],
+        };
+
+        var forClient = DialogSpeakers.ForReview(review);
+        if (!_goalSerializer.Serialize(forClient, 16, out var dialogData)) {
+            Logger.Error("The offer dialog of quest '{Quest}' could not be prepared for review.", Logger.Args(qInstance.QuestName));
+
+            return;
+        }
+
+        SendToSocket(new WIZARD_12_PROTOCOL.MSG_QUESTDIALOG {
+            QuestNameID = message.QuestNameID,
+            ActorDialog = dialogData,
+        });
+    }
+
+    /// <summary>
+    /// The quest's goals in the order the quest gives them: its first goals, then the goals each step adds.
+    /// Goals the chain does not reach follow in template order.
+    /// </summary>
+    private static List<GoalTemplate> GoalsInPlayOrder(QuestTemplate qTemplate) {
+        var byName = qTemplate.m_goals.Where(g => g is not null).GroupBy(g => (string) g.m_goalName)
+            .ToDictionary(g => g.Key, g => g.First());
+        var order = new List<string>();
+        var batch = qTemplate.m_startGoals?.Select(n => (string) n).ToList() ?? [];
+        while (batch.Count > 0) {
+            batch = batch.Where(n => !order.Contains(n)).ToList();
+            order.AddRange(batch);
+            batch = qTemplate.m_goalLogic?
+                .Where(step => step?.m_goalsAND?.Any(n => batch.Contains(n)) == true
+                            || step?.m_goalsOR?.Any(n => batch.Contains(n)) == true)
+                .SelectMany(step => step.m_goalsToAdd ?? [])
+                .Select(n => (string) n)
+                .Distinct()
+                .ToList() ?? [];
+        }
+
+        return [.. order.Where(byName.ContainsKey).Select(n => byName[n]),
+                .. byName.Where(kv => !order.Contains(kv.Key)).Select(kv => kv.Value)];
     }
 
     [MessageHandler(typeof(CHARACTER_103_PROTOCOL.MSG_QUESTCOMMAND))]
@@ -598,7 +795,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
                 state = "done";
             }
             else {
-                var total = gTemplate.m_tallyCounter?.m_count ?? 0;
+                var total = GoalTotals.Of(gTemplate);
                 state = total > 0 ? $"active {gInstance.CurrentProgress}/{total}" : "active";
             }
 
@@ -677,8 +874,45 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
+        // Zone objects the quest changed for the character (a gate it opened) go back as well.
+        var undone = 0;
+        foreach (var tag in QuestDynaModTags(GetQuestTemplate(registryName))) {
+            if (wizard.DynamodSet?.Dynamods?.Any(d => tag.Equals(d.ClientTag, StringComparison.OrdinalIgnoreCase)) != true) {
+                continue;
+            }
+
+            SessionActor.ActorRef.Tell(new CHARACTER_103_PROTOCOL.MSG_REMOVEDYNAMOD {
+                DynaMod = new ResRemoveDynaMod { m_dynaModClientTag = tag },
+                ContextActor = SessionActor.ActorRef,
+            });
+            undone++;
+        }
+
+        NotifyQuestsChanged(wizard);
         CommandReply($"Removed quest '{registryName}' ({(wasActive ? "was active" : "was not active")}, "
-            + $"{cleared} registry entries cleared). It can be offered again.");
+            + $"{cleared} registry entries cleared"
+            + (undone > 0 ? $", {undone} zone object changes undone, seen on entering their zone again" : "")
+            + "). It can be offered again.");
+    }
+
+    private static IEnumerable<string> QuestDynaModTags(QuestTemplate qTemplate) {
+        if (qTemplate is null) {
+            return [];
+        }
+
+        var lists = new List<ResultList> { qTemplate.m_startResults, qTemplate.m_endResults };
+        foreach (var goal in qTemplate.m_goals ?? []) {
+            lists.Add(goal.m_activateResults);
+            lists.Add(goal.m_completeResults);
+        }
+
+        return lists
+            .Where(list => list?.m_results is not null)
+            .SelectMany(list => list.m_results)
+            .OfType<ResAddDynaMod>()
+            .Select(mod => (string) mod.m_dynaModClientTag)
+            .Where(tag => !string.IsNullOrEmpty(tag))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
     private void CommandGrantQuest(Wizard wizard, string questName, bool force) {
@@ -728,7 +962,19 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
 
         SendQuestStartingMessage(quest, questInstance);
+        NotifyQuestsChanged(wizard);
     }
+
+    /// <summary>
+    /// Tells the zone's sigils that the player's quests changed, so a sigil a quest opens lights up for
+    /// them at once (without leaving the zone).
+    /// </summary>
+    private void NotifyQuestsChanged(Wizard wizard)
+        => SessionActor.ActorRef.Tell(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+            Messages = [new ZONE_102_PROTOCOL.MSG_PLAYERQUESTSCHANGED { PlayerActor = SessionActor.ActorRef, Wizard = wizard }],
+            Sender = SessionActor.ActorRef,
+            Targets = ZoneBroadcastTarget.Sigils,
+        }, Self);
 
     [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_COMBATWIN))]
     private void ReceiveCombatVictory(COMBAT_106_PROTOCOL.MSG_COMBATWIN message) {
@@ -765,7 +1011,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
                     continue;
                 }
 
-                ProcessCombatGoal(wizard, qInstance, bountyGoal, message.MobAdjectives, foughtWithGroupMate);
+                ProcessCombatGoal(wizard, qInstance, bountyGoal, message.AdjectivesPerDefeatedMob, foughtWithGroupMate);
             }
         }
     }
@@ -791,16 +1037,21 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         ShowQuestStartDialogue(qTemplate);
 
         // Send the quest starting goals now.
-        foreach (var gTemplate in qTemplate.m_goals) {
-            if (!qTemplate.m_startGoals.Contains(gTemplate.m_goalName)) {
-                continue;
-            }
-
+        var startGoals = qTemplate.m_goals.Where(g => qTemplate.m_startGoals.Contains(g.m_goalName)).ToList();
+        foreach (var gTemplate in startGoals) {
             StartGoal(questInstance, gTemplate);
         }
 
-        // Init quest start results.
+        CompleteAutoGoals(questInstance, startGoals);
+
+        // Init quest start results. Spells they teach are shown in the learned-spells window ("You learned: ..."),
+        // as quest rewards are: the cantrips Abner's and Hampshire's tutorials give on accepting.
         var startResults = qTemplate.m_startResults;
+        var wizard = GetActiveWizard();
+        var newSpells = (startResults?.m_results ?? []).OfType<ResLearnSpell>()
+            .Select(result => result.m_templateID)
+            .Where(id => wizard is not null && !wizard.SpellbookBehavior.HasSpell(id))
+            .ToList();
         ResultDispatcher.ExecuteResults(
             actorContext: Context,
             results: startResults,
@@ -810,10 +1061,14 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             questName: questInstance.QuestName,
             skipWorldEffects: !ClaimInstanceStep(InstanceQuestClaimKind.QuestStart, questInstance.QuestName, "")
         );
+
+        if (newSpells.Count > 0 && wizard is not null) {
+            SpellTeacher.AnnounceLearned(SessionActor.ActorRef, wizard, newSpells);
+        }
     }
 
     private void SendQuestResumeMessage(QuestTemplate qTemplate, QuestInstance qInstance) {
-        if (!TryBuildSendQuestMessage(qTemplate, qInstance.ID, isNew: false, readyToTurnIn: qInstance.IsReadyForTurnIn(), out var qSendMsg)) {
+        if (!TryBuildSendQuestMessage(qTemplate, qInstance.ID, isNew: false, readyToTurnIn: IsReadyToTurnIn(qInstance, qTemplate), out var qSendMsg)) {
             return;
         }
 
@@ -911,6 +1166,18 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
     }
 
+    /// <summary>
+    /// Completes the goals among those just started that complete by themselves (m_autoComplete). Called once all of
+    /// them have started, so completing one never finds the step empty and ends the quest early.
+    /// </summary>
+    private void CompleteAutoGoals(QuestInstance questInstance, IEnumerable<GoalTemplate> started) {
+        foreach (var goalTemplate in started.Where(g => g.m_autoComplete).ToList()) {
+            if (questInstance.IsGoalActive(goalTemplate.m_goalName)) {
+                CompleteGoal(questInstance, goalTemplate);
+            }
+        }
+    }
+
     private void StartGoal(QuestInstance questInstance, GoalTemplate goalTemplate) {
         var wizard = GetActiveWizard();
 
@@ -997,11 +1264,16 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
-        if (IsVisibleToClient(questInstance.QuestName)) {
+        if (IsVisibleToClient(questInstance.QuestName) && !goalTemplate.m_hideGoal) {
             SendCompleteGoal(questInstance.ID, gInstance.ID);
         }
 
+        // A sigil can open on a goal (the Tower of the Helephant's opens once its "go to the tower" goal is done).
+        NotifyQuestsChanged(wizard);
+
         if (completion != GoalCompletion.CatchUp) {
+            var dialogShown = showCompletionDialogue
+                && FindDialogue(goalTemplate.m_dialogList, GOAL_COMPLETION_DIALOG_TAG)?.m_dialogEntries is { Count: > 0 };
             if (showCompletionDialogue) {
                 ShowGoalCompletionDialogue(goalTemplate, questInstance.ID, gInstance.ID);
             }
@@ -1009,9 +1281,21 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             // The player who completes it first tells the instance; the others run only their personal results.
             var first = completion == GoalCompletion.Own
                 && ClaimInstanceStep(InstanceQuestClaimKind.GoalComplete, questInstance.QuestName, goalTemplate.m_goalName);
+            var (now, afterDialog) = dialogShown
+                ? SplitResultsAfterDialog(goalTemplate.m_completeResults)
+                : (goalTemplate.m_completeResults, null);
+            if (afterDialog is not null) {
+                _resultsAfterDialog.Add(new ResultsAfterDialog(questInstance.ID, gInstance.ID, afterDialog,
+                    questInstance.QuestName, goalTemplate.m_goalName, !first));
+                Timers.StartSingleTimer(
+                    ResultsAfterDialogTimerKey(questInstance.ID, gInstance.ID),
+                    new CHARACTER_103_PROTOCOL.MSG_GOALDIALOGTIMEOUT { QuestID = questInstance.ID, GoalID = gInstance.ID },
+                    PENDING_GOAL_DIALOG_TIMEOUT);
+            }
+
             ResultDispatcher.ExecuteResults(
                 actorContext: Context,
-                results: goalTemplate.m_completeResults,
+                results: now,
                 playerRef: SessionActor.ActorRef,
                 playerObj: GetActiveGameObject(),
                 zoneActor: SessionActor.GetZoneActor(),
@@ -1044,6 +1328,41 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         foreach (var g in gTemplates) {
             StartGoal(questInstance, g);
         }
+
+        CompleteAutoGoals(questInstance, gTemplates);
+
+        // Only the hand-in is left: the quest log lists the quest under "Ready to Turn In".
+        if (gTemplates.Length > 0 && IsReadyToTurnIn(questInstance, qTemplate) && IsVisibleToClient(questInstance.QuestName)) {
+            SendToSocket(new QUEST_MESSAGES_52_PROTOCOL.MSG_QUESTREADYTOTURNIN { QuestID = questInstance.ID });
+        }
+    }
+
+    /// <summary>
+    /// Whether only the quest's hand-in is left: the step that completes the quest is underway, its goals are
+    /// all talk goals, and no other goal is still active. A quest whose goals are all done is ready too.
+    /// </summary>
+    private static bool IsReadyToTurnIn(QuestInstance qInstance, QuestTemplate qTemplate) {
+        if (qInstance.GoalProgress.All(g => g.IsGoalCompleted())) {
+            return true;
+        }
+
+        var handIn = qTemplate.m_goalLogic?
+            .Where(step => step?.m_completeQuest == true)
+            .SelectMany(step => (step.m_goalsAND ?? []).Concat(step.m_goalsOR ?? []))
+            .Select(name => (string) name)
+            .ToHashSet() ?? [];
+        if (handIn.Count == 0) {
+            return false;
+        }
+
+        var handInGoals = qTemplate.m_goals.Where(g => g is not null && handIn.Contains(g.m_goalName)).ToList();
+        if (handInGoals.Count == 0 || handInGoals.Any(g => g.m_goalType != GOAL_TYPE.GOAL_TYPE_PERSONA)) {
+            return false;
+        }
+
+        var active = qInstance.GoalProgress.Where(g => g.DoesPlayerHaveGoal() && !g.IsGoalCompleted()).ToList();
+
+        return active.Count > 0 && active.All(g => handIn.Contains(g.GoalName));
     }
 
     private void PostGoalCompleteEvent(string questName, string goalName) {
@@ -1077,9 +1396,15 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         // The "Complete" entry counts this player's completions of a dungeon quest.
         if (IsZoneDungeonQuest(wizard, questInstance.QuestName)) {
             wizard.SetQuestRegistryValue(questInstance.QuestName, QUEST_COMPLETED_ENTRY, runCount + 1);
+
+            // The dungeon is done: it resets once the player leaves it (DungeonService), not after 30 minutes.
+            if (DungeonRuns.Get(wizard.CharId) is { } run) {
+                run.Finished = true;
+            }
         }
 
         TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Recheck });
+        NotifyQuestsChanged(wizard);
 
         if (IsVisibleToClient(questInstance.QuestName)) {
             SendCompleteQuest(questInstance.ID);
@@ -1092,6 +1417,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
+        _questCompletionDialogShown = FindDialogue(qTemplate.m_dialogList, "Complete") is not null;
         ShowQuestCompletionDialogue(qTemplate);
 
         ResultDispatcher.ExecuteResults(
@@ -1125,7 +1451,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     }
 
     private void SendGoalMessage(GoalTemplate gTemplate, QuestInstance qInstance, byte sendType = 0, bool forceSendDestZone = true) {
-        if (!IsVisibleToClient(qInstance.QuestName)) {
+        // A hidden goal (m_hideGoal) is never shown in the quest log.
+        if (!IsVisibleToClient(qInstance.QuestName) || gTemplate.m_hideGoal) {
             return;
         }
 
@@ -1177,7 +1504,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         var packet = new QUEST_MESSAGES_52_PROTOCOL.MSG_SENDGOAL {
             QuestID = qInstance.ID,
             GoalID = gInstance.ID,
-            GoalNameID = gTemplate.m_goalNameID,
+            GoalNameID = GoalNameIds.Of(gTemplate),
             GoalTitle = gTemplate.m_goalTitle,
             GoalLocation = gTemplate.m_locationName,
             GoalDestinationZone = (sendType == 2) ? "" : destZone,
@@ -1189,9 +1516,9 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             GoalStatus = 0,                      // *** ACTIVE on retail captures ***
             GoalCount = gInstance.CurrentProgress,
             UseTally = (byte) (gTemplate.m_tallyCounter is not null ? 1 : 0),
-            GoalTotal = gTemplate.m_tallyCounter?.m_count ?? 0,
+            GoalTotal = GoalTotals.Of(gTemplate),
             TallyText = gTemplate.m_tallyCounter?.m_descriptor ?? "",
-            SubscriberGoalTotal = gTemplate.m_tallyCounter?.m_count ?? 0,
+            SubscriberGoalTotal = GoalTotals.Of(gTemplate),
             SendType = sendType,                 // 0=resume/start-of-zone, 1=start, 2=progress
             GoalMadlibs = madLibData,
             ClientTags = clientTagData,
@@ -1225,37 +1552,45 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     private void ProcessCombatGoal(Wizard wizard,
                                    QuestInstance qInstance,
                                    BountyGoalTemplate goalTemplate,
-                                   string[] defeatedMobAdjectives,
+                                   string[][] adjectivesPerDefeatedMob,
                                    bool foughtWithGroupMate) {
-        var shouldIncrement = goalTemplate.m_goalType == GOAL_TYPE.GOAL_TYPE_BOUNTY;
         var goalMobAdjectives = goalTemplate.m_npcAdjectives ?? [];
 
-        // Check to see if the defeated mob matches the goal's NPC adjectives.
-        if (!defeatedMobAdjectives.Any(adjective => goalMobAdjectives.Contains(adjective))) {
+        var matchCount = adjectivesPerDefeatedMob.Count(mobAdjectives
+            => mobAdjectives.Any(adjective => goalMobAdjectives.Contains(adjective)));
+        if (matchCount == 0) {
             return;
         }
 
-        // If there were, determine how many of the adjectives matched.
-        // We'll increment by that amount.
-        var matchCount = defeatedMobAdjectives.Count(adjective => goalMobAdjectives.Contains(adjective));
-
+        var creditCount = goalTemplate.m_goalType == GOAL_TYPE.GOAL_TYPE_BOUNTY ? matchCount : 0;
         if (goalTemplate.m_goalType == GOAL_TYPE.GOAL_TYPE_BOUNTYCOLLECT) {
-            var chance = goalTemplate.m_tallyCounter?.m_percentChance ?? DEFAULT_KILL_COLLECT_CHANCE;
-            shouldIncrement = new Random().NextDouble() <= chance;
+            var chance = KillCollectChance(goalTemplate);
+            var random = Random.Shared;
+            var gotGroupCredit = false;
 
-            // todo: live's bonus size is unknown; a group win gets one more roll at the same chance.
-            if (!shouldIncrement && foughtWithGroupMate && new Random().NextDouble() <= chance) {
-                shouldIncrement = true;
+            // Each defeated mob that matches the goal rolls for its own drop.
+            for (int i = 0; i < matchCount; i++) {
+                if (random.NextDouble() <= chance) {
+                    creditCount++;
+                }
+                // todo: live's bonus size is unknown; a group win gets one more roll at the same chance.
+                else if (foughtWithGroupMate && random.NextDouble() <= chance) {
+                    creditCount++;
+                    gotGroupCredit = true;
+                }
+            }
+
+            if (gotGroupCredit) {
                 SendToSocket(new WIZARD_12_PROTOCOL.MSG_GROUPQUESTCREDIT());
             }
         }
 
-        if (shouldIncrement) {
-            for (int i = 0; i < matchCount; i++) {
+        if (creditCount > 0) {
+            for (int i = 0; i < creditCount; i++) {
                 wizard.IncrementQuestGoal(qInstance.QuestName, goalTemplate.m_goalName);
             }
 
-            var goalMax = goalTemplate.m_tallyCounter?.m_count ?? 0;
+            var goalMax = GoalTotals.Of(goalTemplate);
             var gInstance = qInstance.GoalProgress.FirstOrDefault(g => g.GoalName == goalTemplate.m_goalName);
 
             if (gInstance != null && gInstance.CurrentProgress >= goalMax) {
@@ -1268,6 +1603,13 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
     }
 
+    private static double KillCollectChance(GoalTemplate goalTemplate) {
+        // The data mixes fractions (1.0) with whole percentages (90).
+        var chance = goalTemplate.m_tallyCounter?.m_percentChance ?? DEFAULT_KILL_COLLECT_CHANCE;
+
+        return chance > 1 ? chance / 100.0 : chance;
+    }
+
     private string GetPatronIconFromGoal(GoalTemplate gTemplate) {
         var qTemplate = _cachedQuestTemplates
             .FirstOrDefault(q => q.m_goals.Contains(gTemplate));
@@ -1276,7 +1618,12 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         }
 
         // Check the quest dialog for the "Prep" section.
-        // The patron will be whomever gave the player the quest.
+        // The patron will be whomever gave the player the quest. No one gives a dungeon's quest: the Prep
+        // lines it has are what its dungeon said on granting it (its bosses), for the review.
+        if (DungeonQuestIndex.IsDungeonQuest(qTemplate.m_questName)) {
+            return "";
+        }
+
         var dialogList = qTemplate.m_dialogList as ActorDialogList;
         var prepDialogList = dialogList?.m_dialogs.FirstOrDefault(de => de.m_dialogTag == "Prep");
 
@@ -1476,10 +1823,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
                 }
             }
 
-            loot.Add(new AddSpellLootInfo {
-                m_lootType = LOOT_TYPE.LOOT_TYPE_ADD_SPELL,
-                m_spellID = learnSpell.m_templateID,
-            });
+            loot.Add(SpellTeacher.LootInfo(learnSpell.m_templateID));
         }
     }
 
@@ -1517,8 +1861,26 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
     private void ShowGoalStartDialogue(GoalTemplate goalTemplate, ulong questId, ulong goalId)
         => ShowDialogue(goalTemplate.m_dialogList, "Prep", "QuestStart", questId, goalId);
 
-    private void ShowGoalCompletionDialogue(GoalTemplate goalTemplate, ulong questId, ulong goalId)
-        => ShowDialogue(goalTemplate.m_dialogList, GOAL_COMPLETION_DIALOG_TAG, "Completion", questId, goalId);
+    private void ShowGoalCompletionDialogue(GoalTemplate goalTemplate, ulong questId, ulong goalId) {
+        var dialog = FindGoalCompletionDialogue(goalTemplate);
+        if (dialog is not null) {
+            SendActorDialog(dialog, "Completion", questId, goalId);
+        }
+    }
+
+    private static ActorDialog FindGoalCompletionDialogue(GoalTemplate goalTemplate) {
+        var completion = FindDialogue(goalTemplate.m_dialogList, GOAL_COMPLETION_DIALOG_TAG);
+        if (completion?.m_dialogEntries is { Count: > 0 }) {
+            return completion;
+        }
+
+        // Side quest data keeps a talk goal's conversation under the hyperlink tag.
+        var hyperlink = goalTemplate is PersonaGoalTemplate
+            ? FindDialogue(goalTemplate.m_dialogList, GoalHyperlinkDialogTag)
+            : null;
+
+        return hyperlink?.m_dialogEntries is { Count: > 0 } ? hyperlink : null;
+    }
 
     private void ShowQuestCompletionDialogue(QuestTemplate questTemplate)
         => ShowDialogue(questTemplate.m_dialogList, "Complete", "QuestComplete");
@@ -1571,7 +1933,9 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return;
         }
 
-        var keep = DungeonQuestIndex.GetQuestsForZones(progress.IsInstance ? progress.Zones : [wizard.Zone])
+        // A dungeon run keeps its quests while it lasts, also while the player is away and may return (DungeonService).
+        var zones = (progress.IsInstance ? progress.Zones : [wizard.Zone]).Concat(DungeonRuns.RunZones(wizard.CharId));
+        var keep = DungeonQuestIndex.GetQuestsForZones(zones)
             .Select(t => (string)t.m_questName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -1650,6 +2014,19 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
                     continue;
                 }
 
+                // An instance that knows nothing of the quest (built again after a server restart, say) takes the
+                // player's progress, instead of handing the quest out again on every floor.
+                if (instanceGoals.Length == 0 && savedGoals.Count > 0 && !completedQuests.Contains(template.m_questName)) {
+                    foreach (var goalName in saved.GoalProgress.Where(g => g.IsGoalCompleted()).Select(g => g.GoalName)) {
+                        ClaimInstanceStep(InstanceQuestClaimKind.GoalComplete, template.m_questName, goalName);
+                    }
+
+                    Logger.Debug("The instance took character {CharId}'s progress in dungeon quest '{Quest}'.",
+                        Logger.Args(wizard.CharId, template.m_questName));
+
+                    continue;
+                }
+
                 DropSavedDungeonQuest(wizard, saved);
             }
 
@@ -1667,6 +2044,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             }
 
             SendQuestStartingMessage(template, questInstance);
+            NotifyQuestsChanged(wizard);
 
             Logger.Debug("Granted dungeon quest '{Quest}' to character {CharId} in '{Zone}'.",
                 Logger.Args(template.m_questName, wizard.CharId, wizard.Zone));
@@ -1704,6 +2082,7 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             return false;
         }
 
+        NotifyQuestsChanged(wizard);
         if (!IsVisibleToClient(questName)) {
             return true;
         }
@@ -1871,7 +2250,8 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
         qSendMsg = new QUEST_MESSAGES_52_PROTOCOL.MSG_SENDQUEST {
             QuestID = questId,
             QuestNameID = StringHash.Compute(qTemplate.m_questName),
-            QuestType = 0, // ?
+            // Imlight's dungeon quests are the ones a zone requirement marks.
+            QuestType = DungeonQuestIndex.IsDungeonQuest(qTemplate.m_questName) ? s_encounterQuestType : 0u,
             QuestLevel = qTemplate.m_questLevel,
             QuestTitle = qTemplate.m_questTitle,
             QuestInfo = "", // ?
@@ -1879,14 +2259,14 @@ internal class QuestService(SessionActor sessionActor) : MessageService(sessionA
             QuestMadlibs = madLibData,
             GoalData = "", // This field is empty per packet captures.
             Rewards = serializedRewards,
-            ClientTags = "",
+            ClientTags = "",   // quests carry no client tags (goals do)
             AssociatedWorlds = serializedWorlds,
             NoQuestHelper = qTemplate.m_noQuestHelper ? (byte) 1 : (byte) 0,
             Mainline = qTemplate.m_mainline ? (byte) 1 : (byte) 0,
             ReadyToTurnIn = readyToTurnIn ? (byte) 1 : (byte) 0,
             SkipQHAutoSelect = 0,
             PetOnlyQuest = qTemplate.m_playAsYourPetNPC ? (byte) 1 : (byte) 0,
-            ActivityType = 0, // ?
+            ActivityType = (byte) qTemplate.m_activityType,
         };
 
         return true;
