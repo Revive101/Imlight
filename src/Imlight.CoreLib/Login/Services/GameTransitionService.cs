@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/25/2026
  */
 
 using System;
@@ -43,7 +43,9 @@ using Imcodec.Math;
 using Imcodec.MessageLayer.Generated;
 using Imcodec.Types;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Housing.Access;
 using Imlight.CoreLib.Game.Housing.Houses;
+using Imlight.CoreLib.Game.Housing.Items;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
 using Imlight.CoreLib.Shared.Resources;
@@ -113,8 +115,9 @@ internal class GameTransitionService(SessionActor sessionActor) : MessageService
         Logger.Information("Sending wizard {name} to game server {IP}:{Port}.",
             Logger.Args(wizardName, gameServer.IP, gameServer.Port));
 
-        var zoneName = DetermineZone(character);
-        var location = DetermineLocation(character);
+        var (zoneName, location) = TryLeaveArena(character, out var arenaZone, out var arenaLocation)
+            ? (arenaZone, arenaLocation)
+            : (DetermineZone(character), DetermineLocation(character));
 
         var charSelectedMsg = new LOGIN_7_PROTOCOL.MSG_CHARACTERSELECTED() {
             // Set details about the game server.
@@ -187,6 +190,27 @@ internal class GameTransitionService(SessionActor sessionActor) : MessageService
         return string.IsNullOrEmpty(wizard.PreviousZone) || IsUnreachableOnLogin(wizard.PreviousZone)
             ? ConfigurationManager.Settings["Character.StartingZone"]
             : wizard.PreviousZone;
+    }
+
+    // A Monstrodome's arena is the owner's instance, entered from their house, and a login carries no house: the player
+    // leaves it as they would the house they came from, to that house's world hub (the Commons for Wizard City's).
+    private static bool TryLeaveArena(Wizard wizard, out string zone, out string location) {
+        zone = location = null;
+        if (!Monstrodome.IsArenaZone(wizard.Zone)) {
+            return false;
+        }
+
+        // The way back remembered on entering is not used: the login goes to the hub instead.
+        Monstrodome.TryTakeReturn(wizard.CharId, out _, out _);
+
+        if (HouseExits.TryResolve(wizard.PreviousZone, out zone, out location)) {
+            return true;
+        }
+
+        zone = ConfigurationManager.Settings["Character.StartingZone"];
+        location = "Start";
+
+        return true;
     }
 
     private static bool IsMinigameZone(string zone)

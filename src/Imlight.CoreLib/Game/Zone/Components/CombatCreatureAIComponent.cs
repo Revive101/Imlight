@@ -34,7 +34,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/01/2026
+ * Last Updated: 12/03/2026
  */
 
 using System;
@@ -231,31 +231,48 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
 
     [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_COMBATDEATH))]
     private void ReceiveCombatDeath(COMBAT_106_PROTOCOL.MSG_COMBATDEATH message) {
+        // Leaving the duel alive: no death animation, and the spawn point is told so it does not count
+        // as defeated (told before the delete, which reaches it later through the zone).
+        if (message.Survived && !_sentFinalKill && _currentSubCircle?.IsSummonedMinion != true) {
+            _sentFinalKill = true;
+            Entity.SupervisorRef?.Tell(new ZONE_102_PROTOCOL.MSG_CREATURESURVIVED {
+                GameObjectID = Entity.ActiveGameObject.m_globalID,
+            });
+            Entity.DeleteObject();
+
+            return;
+        }
+
         if (_sentFinalKill || !_isInDuel) {
             Entity.DeleteObject();
 
             return;
         }
 
-        // A minion has no world to return to: remove and delete now, no death-animation timer.
+        // A minion has no world to return to: remove and delete now, no death-animation timer. Its own ID: at the end of
+        // the duel the circle may already have been emptied.
         if (_currentSubCircle?.IsSummonedMinion == true) {
             _currentDuelComponent.ZoneBroadcast(new DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATREMOVE {
                 DuelID = _currentDuelComponent.SigilId,
-                ParticipantID = _currentSubCircle.ParticipantObject.m_globalID
+                ParticipantID = Entity.ActiveGameObject.m_globalID
             });
             _sentFinalKill = true;
             Entity.DeleteObject();
 
-            // Free the sub-circle so a future summon can reuse the slot.
-            CombatDuelComponent.OnMinionRemoved(_currentSubCircle);
+            // Free the sub-circle so a future summon can reuse the slot, unless a newer minion holds it already.
+            var holder = _currentSubCircle.ParticipantObject;
+            if (holder is null || holder.m_globalID == Entity.ActiveGameObject.m_globalID) {
+                CombatDuelComponent.OnMinionRemoved(_currentSubCircle);
+            }
 
             return;
         }
 
-        // I have died. Remove myself from the current duel.
+        // I have died. Remove myself from the current duel: by my own ID, as the duel may have ended and emptied my
+        // circle before this reached me (the last creatures falling together).
         _currentDuelComponent.ZoneBroadcast(new DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATREMOVE {
             DuelID = _currentDuelComponent.SigilId,
-            ParticipantID = _currentSubCircle.ParticipantObject.m_globalID
+            ParticipantID = Entity.ActiveGameObject.m_globalID
         });
 
         // Send this message to ourselves again after a delay to delete the entity. This lets the combat death animation play out,
@@ -387,6 +404,12 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
         }
 
         var targetIdx = GetMostHatedTarget();
+        if (targetIdx < 0) {
+            _passReason = "no enemy to target";
+            msg.MoveType = (byte) CombatMoveType.Pass;
+            return msg;
+        }
+
         msg.SpellTarget = (byte) targetIdx;
 
         // Are we smart enough to use our highest pip spell?
@@ -480,6 +503,12 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
             msg.SpellSelection = (byte) _roundHand.m_spellList.IndexOf(selectedSpell);
 
             var targetIdx = GetMostHatedTarget();
+            if (targetIdx < 0) {
+                _passReason = "no enemy to target";
+                msg.MoveType = (byte) CombatMoveType.Pass;
+                return msg;
+            }
+
             msg.SpellTarget = (byte) targetIdx;
         }
 
@@ -560,7 +589,8 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
     }
 
     private void InitiatizeHateTable() {
-        // Create the hate table.
+        // Create the hate table, afresh for each duel.
+        _hateTable.Clear();
         int start = (_currentSubCircle.SlotIndex < 4) ? 4 : 0;
         int end = (_currentSubCircle.SlotIndex < 4) ? _currentDuelComponent.SubCircles.Length : _currentDuelComponent.SubCircles.Length / 2;
 
@@ -583,7 +613,7 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
         if (_currentSubCircle.IsMindControlled) {
             var enemies = GetControlledEnemies().ToArray();
 
-            return enemies.Length == 0 ? 0 : enemies[_random.Next(enemies.Length)].SlotIndex;
+            return enemies.Length == 0 ? -1 : enemies[_random.Next(enemies.Length)].SlotIndex;
         }
 
         var orderedHateTable = _hateTable.OrderByDescending(x => x.Value);
@@ -600,7 +630,9 @@ internal sealed class CombatCreatureAIComponent(ZoneEntity entity) : ZoneEntityC
             }
         }
 
-        return 0;
+        // No enemy can be targeted (all out of reach this round): none, so the creature passes rather than turning on
+        // the creature in slot 0.
+        return -1;
     }
 
     private void UpdateHateTable(int targetIdx, int hateValue) {

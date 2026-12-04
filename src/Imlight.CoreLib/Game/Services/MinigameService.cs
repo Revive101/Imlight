@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/24/2026
  */
 
 using System;
@@ -291,8 +291,11 @@ internal class MinigameService(SessionActor sessionActor) : MessageService(sessi
             SendToSocket(leaveMinigameMsg);
 
             if (_activeChest is not null) {
+                // The chest game ends once its rewards window is done with (MinigameProcess), so the player returns now.
                 var chest = _activeChest;
                 _activeChest = null;
+                Logger.Debug("{Wizard} returns from the chest game",
+                    Logger.Args(GetActiveWizard().PlayerNameBehavior.GetWizardName()));
                 Teleport(
                     destinationZone: chest.ReturnZone,
                     destinationLocation: chest.ReturnLocation,

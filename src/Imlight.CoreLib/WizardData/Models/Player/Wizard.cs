@@ -118,6 +118,8 @@ public class Wizard {
     public ServerQuestBehavior QuestBehavior { get; set; }
     public ServerBadgeBehavior BadgeBehavior { get; set; } = new();
     public ServerPvPEloBehavior PvPEloBehavior { get; set; } = new();
+    /// <summary>The tutorial tips the client has shown this wizard (TipData ids), so it does not show them again.</summary>
+    public List<uint> TutorialTipsRead { get; set; } = [];
 
     [JsonIgnore] public Account Account;
     // Holds character data before attachment and is replaced by the initialized player object.
@@ -143,6 +145,12 @@ public class Wizard {
     [JsonIgnore] public List<GameEffectBase> GameEffects = [];
     [JsonIgnore] private int _lastEffectInternalId = -1;
     [JsonIgnore] public string GameServerIp;
+
+    /// <summary>
+    /// The DynamicServerProcID the client was given for the zone it is in: the top 16 bits of the global ids it gives the
+    /// objects it builds itself, such as a house's placed objects.
+    /// </summary>
+    [JsonIgnore] public uint ServerProcId;
     [JsonIgnore] public ushort GameServerPort;
     [JsonIgnore] public string QueuedZoneName;
     [JsonIgnore] public string QueuedZoneLocation;
@@ -153,7 +161,21 @@ public class Wizard {
     [JsonIgnore] internal DynamodSet DynamodSet { get; set; }
     [JsonIgnore] internal bool IsInCombatGrace { get; set; }
     [JsonIgnore] internal bool IsInDuel { get; set; }
-    [JsonIgnore] public int TutorialStage { get; set; }
+    /// <summary>
+    /// The intro tutorial's stage, as the client reports it. Kept in the quest registry so it is saved: the
+    /// client resumes the tutorial at the stage it is sent on entering a tutorial zone, and the tower door
+    /// checks it (ReqTutorialStage), so it must survive zone changes, relogs and restarts.
+    /// </summary>
+    [JsonIgnore] public int TutorialStage {
+        get => (int) (QuestBehavior?.GetRegistryValue(TUTORIAL_STAGE_ENTRY) ?? 0);
+        set {
+            if (TutorialStage != value) {
+                SetRegistryValue(TUTORIAL_STAGE_ENTRY, (ulong) Math.Max(value, 0));
+            }
+        }
+    }
+
+    private const string TUTORIAL_STAGE_ENTRY = "Tutorial_Intro_Stage";
 
     /// <summary>
     /// Tracks the current emote state of the player during this session.
@@ -167,6 +189,11 @@ public class Wizard {
     public ByteString RadialMenu3Data { get; set; } = new ByteString();
 
     public ByteString CrownShopWishlist { get; set; }
+
+    /// <summary>
+    /// The Monstrology tome: each creature collected (by its key, MonsterTome) and the Animus collected from it.
+    /// </summary>
+    public Dictionary<uint, int> MonsterTome { get; set; } = [];
     /// <summary>
     /// Tracks hatched pets for MSG_PETTOMEPETADDED. Key: pet global ID, Value: pet template ID.
     /// Runtime-only; not persisted (the pet tome behavior blob handles persistence).
@@ -427,6 +454,37 @@ public class Wizard {
 
     public void UpdateMaxMana(int newMaxMana) {
         GameStats.m_baseMana = newMaxMana;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
+    public void UpdateCantripXP(int cantripXP) {
+        GameStats.m_cantripXP = cantripXP;
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterGameStats(this);
+    }
+
+    /// <summary>
+    /// Adds Animus of a creature to the Monstrology tome, and saves it.
+    /// </summary>
+    public void AddMonsterAnimus(uint creatureKey, int animus) {
+        MonsterTome ??= [];
+        // A creature enters the tome only when collected; once in, it stays (at 0 when all is spent).
+        if (animus <= 0 && !MonsterTome.ContainsKey(creatureKey)) {
+            return;
+        }
+
+        MonsterTome[creatureKey] = Math.Max(0, MonsterTome.GetValueOrDefault(creatureKey) + animus);
+
+        // Persistent save.
+        WizardCollection.UpdateCharacterMonsterTome(this);
+    }
+
+    public void UpdateMonsterMagic(byte level, int xp) {
+        GameStats.m_monsterMagicLevel = level;
+        GameStats.m_monsterMagicXP = xp;
 
         // Persistent save.
         WizardCollection.UpdateCharacterGameStats(this);
@@ -2150,8 +2208,9 @@ public class Wizard {
                 continue;
             }
 
-            // Remove completed quests.
-            if (QuestBehavior.HasCompletedQuest(quest.QuestName)) {
+            // Remove completed quests. A dungeon quest is run again and again, its "Complete" entry counting the runs,
+            // so a run underway is kept (dropping it gave the quest out afresh on every floor of the second run).
+            if (QuestBehavior.HasCompletedQuest(quest.QuestName) && !DungeonQuestIndex.IsDungeonQuest(quest.QuestName)) {
                 QuestBehavior.CurrentQuestInstances.Remove(quest);
                 QuestInstanceCollection.RemoveQuestInstance(CharId, quest.QuestName);
 

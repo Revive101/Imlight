@@ -35,7 +35,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -78,6 +78,19 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     public bool IsInstance { get; }
 
     /// <summary>
+    /// The owner of the instance this zone is in: a character, or the item of a Monstrodome whose arena it is; 0 for a shared zone.
+    /// </summary>
+    public ulong OwnerCharId { get; }
+
+    /// <summary>
+    /// The requirements of the entrance trigger behind each trigger-spawned gauntlet door of this zone
+    /// instance, by the door's zone tag (e.g. "PA_ArenaDoor01"). A door looks open to a player who meets
+    /// them (see QuestGateDoorComponent). Filled by the trigger supervisor when the zone loads.
+    /// </summary>
+    internal System.Collections.Concurrent.ConcurrentDictionary<string, RequirementList> GateRequirements { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// The zone path, formatted as it would be in the access pass.
     /// </summary>
     public string ZonePath { get; init; }
@@ -117,6 +130,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     private readonly IActorRef _volumeSupervisor;
     private readonly IActorRef _triggerSupervisor;
     private readonly IActorRef _pathSupervisor;
+    private readonly IActorRef _monstrodomeSupervisor;
     private readonly Stopwatch _zoneLoadTimer;
     private readonly Dictionary<IActorRef, IServerMessage> _pendingPlayerEvents = [];
     private readonly HashSet<ushort> _mobileIdMap = [];
@@ -124,7 +138,11 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     private readonly HashSet<GID> _criticalObjectIds = [];
     private bool _isLoading;
     private readonly HashSet<IActorRef> _players = [];
+    // The zones this one's teleports lead to, which each player coming in has the client download.
+    private GAME_5_PROTOCOL.MSG_DOWNLOADPACKAGE _adjacentZonesDownload;
     private const string IDLE_EXPIRE_TIMER = "instance-idle-expire";
+    // Let go while wizards were in it (MSG_INSTANCEIDLEEXPIRE.Released): drops when the last one leaves.
+    private bool _dropWhenEmpty;
     private const int DEFAULT_INSTANCE_IDLE_MINUTES = 10;
     private const int PUBLIC_ZONE_IDLE_MINUTES = 10; // todo: tune
     private bool _activitySinceIdleRequest;
@@ -138,11 +156,13 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     /// <param name="dynamicZoneId">The dynamic zone ID of the zone.</param>
     /// <param name="isInstance">Whether this zone is a private, per-owner instance.</param>
     /// <param name="questProgress">The quest progress shared by the zones of one instance container; null for a zone of its own.</param>
-    public Zone(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null) {
+    /// <param name="ownerCharId">The character whose instance this is; 0 for a shared zone.</param>
+    public Zone(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null, ulong ownerCharId = 0) {
         this.ScriptState = new ZoneScriptState(questProgress);
         this.ZonePath = zonePath;
         this._dynamicZoneId = dynamicZoneId;
         this.IsInstance = isInstance;
+        this.OwnerCharId = ownerCharId;
         this._isLoading = true;
         this._zoneLoadTimer = new Stopwatch();
 
@@ -161,6 +181,12 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _statueSupervisor = CreateSupervisor<ZoneStatueSupervisor>();
         _supervisors.Add(_statueSupervisor);
 
+        // A Monstrodome's arena stands the owner's creatures, as echoes, at its sigil.
+        if (isInstance && ownerCharId != 0 && Housing.Items.Monstrodome.IsArenaZone(zonePath)) {
+            _monstrodomeSupervisor = CreateSupervisor<ZoneMonstrodomeSupervisor>();
+            _supervisors.Add(_monstrodomeSupervisor);
+        }
+
         Timers.StartPeriodicTimer("flush-moves", new ZONE_102_PROTOCOL.MSG_FLUSHMOVES(),
             TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
 
@@ -171,8 +197,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     }
 
     // Props
-    public static Props Props(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null)
-        => Akka.Actor.Props.Create(() => new Zone(zonePath, dynamicZoneId, isInstance, questProgress))
+    public static Props Props(string zonePath, uint dynamicZoneId, bool isInstance, InstanceQuestProgress questProgress = null,
+                              ulong ownerCharId = 0)
+        => Akka.Actor.Props.Create(() => new Zone(zonePath, dynamicZoneId, isInstance, questProgress, ownerCharId))
             .WithMailbox("akka.actor.mailbox.zone-priority");
 
     protected override void PreRestart(Exception reason, object message) {
@@ -231,6 +258,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _activitySinceIdleRequest = true;
         Timers.Cancel(IDLE_EXPIRE_TIMER);
         InformZoneSupervisors(message.PlayerActor, message);
+        if (_adjacentZonesDownload is not null) {
+            message.PlayerActor.Tell(_adjacentZonesDownload);
+        }
         RestoreRememberedSpawns(message.Wizard);
         
         // Send response to confirm player was added
@@ -260,7 +290,13 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         _players.Remove(message.PlayerActor);
         _pendingPlayerMoves.RemoveAll(move => move.PlayerActor.Equals(message.PlayerActor));
         ReleaseObjectIdentifier(message.MobileId);
-        ScheduleIdleExpiryIfEmpty();
+        if (_dropWhenEmpty && _players.Count == 0 && !_isLoading) {
+            Self.Tell(new ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE());
+        }
+        else {
+            ScheduleIdleExpiryIfEmpty();
+        }
+
         ReplyToRemovePlayer();
     }
 
@@ -305,7 +341,9 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
             if (moves.Length > 0) {
                 DispatchBroadcast(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
                     Messages = moves,
+                    // Triggers: the objects they spawn (arena doors) follow players too; see ZoneTriggerSupervisor.
                     Targets = ZoneBroadcastTarget.Objects
+                            | ZoneBroadcastTarget.Triggers
                             | ZoneBroadcastTarget.Volumes
                             | ZoneBroadcastTarget.Sigils
                             | ZoneBroadcastTarget.Statues
@@ -339,6 +377,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
 
         _zoneLoadTimer.Restart();
         ZoneData = message.ZoneData;
+        PrepareAdjacentZonesDownload(message.TriggerData);
 
         // Inform each supervisor of the loaded zone data. They are expected to give a reply
         // to inform the zone that they have loaded their data.
@@ -347,6 +386,29 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
             _supervisorLoadResults[supervisor] = false;
             supervisor.Tell(message);
         }
+    }
+
+    // The client refuses a transfer into a zone it has not downloaded ("that area is not quite ready for you"), so a
+    // player coming in has it download the zones this one leads to: its triggers' and doors' teleports (SpiralDB's
+    // ZoneTransfer data) and the teleports in the client's own triggers. A client that has them, or patches nothing,
+    // does nothing.
+    private void PrepareAdjacentZonesDownload(WizZoneTriggers clientTriggers) {
+        // A teleport may name no zone (some client triggers' do not): it is skipped.
+        var stored = WizardData.Collections.ZoneDataCollection.GetZoneData(ZonePath)?.Teleports?
+            .Select(teleport => teleport?.Teleport?.m_destinationZone?.ToString()) ?? [];
+        var own = clientTriggers?.m_triggers?
+            .SelectMany(trigger => trigger?.m_results?.m_results?.OfType<ResTeleport>() ?? [])
+            .Select(teleport => teleport.m_destinationZone?.ToString()) ?? [];
+        var zones = stored.Concat(own)
+            .Where(zone => !string.IsNullOrEmpty(zone) && !string.Equals(zone, ZonePath, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (zones.Count == 0 || !Results.Handlers.ResDownloadPackageHandler.TryBuildMessage(zones, out _adjacentZonesDownload)) {
+            return;
+        }
+
+        Logger.Debug("Zone {ZoneName} has players download the {Count} zones it leads to: {Zones}.",
+            Logger.Args(ZoneName, zones.Count, string.Join(", ", zones)));
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONESUPERVISORLOADRESULTS))]
@@ -511,6 +573,12 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE))]
     private void ReceiveInstanceIdleExpire(ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE message) {
         if (_players.Count > 0 || _isLoading) {
+            // Let go with wizards inside (a sigil room that is no dungeon is let go as they enter it): it drops when
+            // the last of them leaves, not after the idle minutes.
+            if (message.Released && IsInstance) {
+                _dropWhenEmpty = true;
+            }
+
             return;
         }
 
@@ -523,7 +591,7 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         }
 
         Logger.Information("Instance zone {ZoneName} idle with no players, dropping it.", Logger.Args(ZoneName));
-        Context.Parent.Tell(new ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE { ZoneName = ZonePath });
+        Context.Parent.Tell(new ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE { ZoneName = ZonePath, Idle = true });
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_PUBLICZONESTOPCHECK))]
@@ -564,6 +632,8 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
         if ((message.Targets & ZoneBroadcastTarget.Volumes)  != 0) _volumeSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Triggers) != 0) _triggerSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Paths)    != 0) _pathSupervisor.Forward(message);
+        // A Monstrodome arena's echoes are creatures, reached as the creatures of a path are.
+        if ((message.Targets & ZoneBroadcastTarget.Paths)    != 0) _monstrodomeSupervisor?.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Sigils)   != 0) _sigilSupervisor.Forward(message);
         if ((message.Targets & ZoneBroadcastTarget.Statues)  != 0) _statueSupervisor.Forward(message);
     }
@@ -581,6 +651,20 @@ public class Zone : ReceiveProtocolDispatcher, IWithTimers {
                     SpawnObjectID = (uint) spawnId,
                     OnlyIfAbsent = true,
                 }],
+                Targets = ZoneBroadcastTarget.Paths,
+            });
+        }
+
+        // An instance the character kept may still hold a creature that a quest has since despawned from
+        // another zone (an opponent who stays in its room until an NPC elsewhere is talked to). Shared zones
+        // keep theirs: removing it there would take it from everyone.
+        if (!IsInstance) {
+            return;
+        }
+
+        foreach (var spawnId in RememberedSpawns.GetDespawned(wizard, ZonePath)) {
+            DispatchBroadcast(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+                Messages = [new ZONE_102_PROTOCOL.MSG_ZONEPATHDESPAWN { SpawnObjectID = (uint) spawnId }],
                 Targets = ZoneBroadcastTarget.Paths,
             });
         }

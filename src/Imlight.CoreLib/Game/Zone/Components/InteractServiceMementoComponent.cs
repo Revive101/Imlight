@@ -88,6 +88,10 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
     private readonly float _interactionRadius = 300.0f;
     private readonly Dictionary<ulong, IActorRef> _playersInInteractionRange = [];
     private readonly Dictionary<ulong, IActorRef> _playersInRenderRange = [];
+    // Players in interaction range who had nothing to be offered, asked again each wizbang update: a quest can
+    // reach this NPC's goal while they stand by it (Kogasha's ghost appears the moment his duel is won, a moment
+    // before the defeat goal completes).
+    private readonly HashSet<IActorRef> _playersAwaitingOptions = [];
     private List<IServiceComponent> _serviceComponents = [];
     private Dictionary<int, IServiceComponent> _optionIndexToComponent = [];
     private readonly Dictionary<IServiceComponent, int> _componentFirstOption = [];
@@ -133,8 +137,10 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
             : _interactionRadius;
 
         // The same character can come back with a new session actor; never keep the stale one.
+        // A new session has a new client view, which has had no options from this NPC yet.
         if (_playersInInteractionRange.TryGetValue(playerId, out var knownActor) && knownActor != playerActor) {
-            _playersInInteractionRange[playerId] = playerActor;
+            _playersInInteractionRange.Remove(playerId);
+            _playersAwaitingOptions.Remove(knownActor);
         }
 
         if (_playersInRenderRange.TryGetValue(playerId, out var knownRenderActor) && knownRenderActor != playerActor) {
@@ -150,6 +156,7 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
         else if (!IsInHorizontalRadius(playerObj, interactionRadius)
                  && _playersInInteractionRange.ContainsKey(playerId)) {
             _playersInInteractionRange.Remove(playerId);
+            _playersAwaitingOptions.Remove(playerActor);
             SendLeaveServiceRange(playerActor);
         }
 
@@ -183,20 +190,43 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
             return;
         }
 
-        // If this is a reinteract scenario, send service range messages first.
+        // A reinteract refreshes the NPC's options first. With the wizard in the message (the next quest's offer after
+        // a hand-in) they go out now, as sent later they would land on top of the offer and close it, and without a
+        // leave of the service range, which ends the conversation and pulls the camera back from the NPC.
         if (reinteract == 2) {
-            SendLeaveServiceRange(playerActor);
-            SendActorServiceOptions(playerActor, reinteract);
+            if (playerCharacter is not null) {
+                Entity.GetComponentOfType<InteractQuestOfferComponent>()?.Forget(playerCharacter);
+                SendServiceOptions(playerActor, playerCharacter, reinteract);
+            }
+            else {
+                SendLeaveServiceRange(playerActor);
+                SendActorServiceOptions(playerActor, reinteract);
+            }
         }
 
         // Route to the component that owns this option index.
         // Using FirstOrDefault by ServiceName is unsafe when multiple components share
         // the same service name (e.g. InteractQuestSelectComponent shadowing WoodenChestComponent).
-        if (!_optionIndexToComponent.TryGetValue((int) serviceIndex, out var serviceComponent)) {
-            Logger.Warning("No component owns service index {0} for NPC {1} with service name {2}",
-                Logger.Args(serviceIndex, Entity.ActiveGameObject.m_debugName, serviceName));
+        // The server's own follow-up (the next quest's offer after a hand-in) names its service but not the option's
+        // index, which the old option list may not have. It goes by name.
+        // An option may carry a name of its own (the seamstress's Unstitch), so a name no component has keeps the index.
+        var indexed = _optionIndexToComponent.TryGetValue((int) serviceIndex, out var serviceComponent);
+        if (!indexed || (!string.IsNullOrEmpty(serviceName) && serviceComponent.ServiceName != serviceName)) {
+            var named = string.IsNullOrEmpty(serviceName)
+                ? null
+                : _serviceComponents.FirstOrDefault(c => c.ServiceName == serviceName);
+            if (named is not null) {
+                named.OnServiceInteraction(playerActor, playerCharacter, playerObject, 0);
 
-            return;
+                return;
+            }
+
+            if (!indexed) {
+                Logger.Warning("No component owns service index {0} for NPC {1} with service name {2}",
+                    Logger.Args(serviceIndex, Entity.ActiveGameObject.m_debugName, serviceName));
+
+                return;
+            }
         }
 
         // Call the service component's interaction method with the index of its own option.
@@ -249,6 +279,10 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
             }
 
             SendWizBang(result.PlayerActors[i], wizard);
+            if (_playersAwaitingOptions.Contains(result.PlayerActors[i])
+                && _playersInInteractionRange.ContainsValue(result.PlayerActors[i])) {
+                SendServiceOptions(result.PlayerActors[i], wizard, 0);
+            }
         }
     }
 
@@ -264,6 +298,7 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
     }
 
     private void DropPlayer(IActorRef playerActor) {
+        _playersAwaitingOptions.Remove(playerActor);
         foreach (var key in _playersInInteractionRange.Where(x => x.Value == playerActor).Select(x => x.Key).ToArray()) {
             _playersInInteractionRange.Remove(key);
         }
@@ -288,10 +323,14 @@ internal sealed class InteractServiceMementoComponent(ZoneEntity entity)
     private void SendServiceOptions(IActorRef playerActor, Wizard wizard, int reinteract) {
         RefreshServiceMomento(wizard);
 
-        // If we have no service options, do not send anything.
+        // If we have no service options, do not send anything (yet).
         if (_serviceMemento.m_serviceOptions.Count <= 0) {
+            _playersAwaitingOptions.Add(playerActor);
+
             return;
         }
+
+        _playersAwaitingOptions.Remove(playerActor);
 
         // Serialize the service memento and send it to the player.
         var serializer = new ObjectSerializer(

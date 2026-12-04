@@ -41,7 +41,7 @@
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 08/13/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -90,7 +90,7 @@ internal sealed partial class InteractDungeonSigilComponent(ZoneEntity entity)
     }
 
     public override void OnServiceInteraction(IActorRef playerActor, Wizard playerCharacter, CoreObject playerObject, uint serviceOptionIndex) {
-        if (!TryResolveDestination(out var sigil)) {
+        if (!TryResolveDestination(out var sigil) || !MeetsRequirements(playerCharacter, playerActor)) {
             return;
         }
 
@@ -158,6 +158,16 @@ internal sealed partial class InteractDungeonSigilComponent(ZoneEntity entity)
 
         if (TryDeriveTowerDestination(zonePath, tag, zoneData, out var destZone, out var destLoc)) {
             _resolved = new ResolvedSigil(destZone, destLoc);
+            sigil = _resolved;
+
+            return true;
+        }
+
+        // Last, the sigil's own destination from the client's zone data, as minigame sigils use it
+        // (for a sigil that has no teleport in the zone data).
+        var successZone = SigilInfo.m_successZone.ToString();
+        if (!string.IsNullOrEmpty(successZone)) {
+            _resolved = new ResolvedSigil(successZone, SigilInfo.m_successLocations?.FirstOrDefault().ToString() ?? "");
             sigil = _resolved;
 
             return true;

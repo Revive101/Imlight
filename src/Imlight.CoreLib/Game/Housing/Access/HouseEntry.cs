@@ -167,7 +167,8 @@ public sealed record HouseEntry(
     /// Reads the client's echo of a teleport request. The client sends it once the zone is ready.
     /// </summary>
     internal HouseEchoStatus Read(WIZARDHOUSING_50_PROTOCOL.MSG_REQUESTHOUSINGZONETELEPORT echo) {
-        if (Kind == HouseEntryKind.Teleport && echo.TemplateGID == TemplateId) {
+        // The client echoes the template as a global id of type 9, (9 << 40) | template: its low 32 bits are the template.
+        if (Kind == HouseEntryKind.Teleport && (uint) echo.TemplateGID == TemplateId) {
             return HouseEchoStatus.Ready;
         }
 

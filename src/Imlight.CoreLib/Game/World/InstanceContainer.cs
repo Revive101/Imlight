@@ -34,7 +34,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/18/2026
  */
 
 using Akka.Actor;
@@ -43,6 +43,8 @@ using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using Imlight.CoreLib.WizardData.Collections;
 
 namespace Imlight.CoreLib.Game.World;
 
@@ -121,11 +123,30 @@ internal sealed class InstanceContainer(ulong instanceOwnerId, bool removeWhenEm
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE))]
     public void ReceiveDropInstanceZone(ZONE_102_PROTOCOL.MSG_DROPINSTANCEZONE message) {
+        // A dungeon run holds its rooms while the player is elsewhere in it or may still return (DungeonRuns).
+        if (message.Idle && DungeonRuns.IsHeld(_instanceOwnerId, message.ZoneName)) {
+            Logger.Debug("Kept instance zone {ZoneName} (owner {OwnerId}) standing empty: a dungeon run holds it.",
+                Logger.Args(message.ZoneName, _instanceOwnerId));
+
+            return;
+        }
+
         if (!_zones.Remove(message.ZoneName, out var zoneActor)) {
             return;
         }
 
         _questProgress.RemoveZone(message.ZoneName);
+
+        // The dungeon is gone once none of its zones is left: the next copy runs its quests from the start.
+        var remaining = DungeonQuestIndex.GetQuestsForZones(_zones.Keys).Select(t => (string) t.m_questName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var gone = DungeonQuestIndex.GetQuestsForZones([message.ZoneName]).Select(t => (string) t.m_questName)
+            .Where(q => !remaining.Contains(q)).ToList();
+        if (gone.Count > 0) {
+            _questProgress.Forget(gone);
+            Logger.Debug("Instance container {OwnerId} forgot the progress of dungeon quest(s) {Quests}: their zones are gone.",
+                Logger.Args(_instanceOwnerId, string.Join(", ", gone)));
+        }
 
         if (_zoneDynamicIds.Remove(message.ZoneName, out var dynamicId)) {
             _dynamicZoneIds.Remove(dynamicId);
@@ -140,6 +161,16 @@ internal sealed class InstanceContainer(ulong instanceOwnerId, bool removeWhenEm
         // A match container serves one match only, so nothing will ever transfer into it again.
         if (_zones.Count == 0 && removeWhenEmpty) {
             Context.Parent.Tell(new ZONE_102_PROTOCOL.MSG_MATCHCONTAINEREMPTY { OwnerId = _instanceOwnerId });
+        }
+    }
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES))]
+    public void ReceiveReleaseDungeonZones(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES message) {
+        // Each zone drops itself when nobody is in it (MSG_INSTANCEIDLEEXPIRE), so a partner still inside stays.
+        foreach (var zoneName in message.ZoneNames) {
+            if (_zones.TryGetValue(zoneName, out var zoneActor)) {
+                zoneActor.Tell(new ZONE_102_PROTOCOL.MSG_INSTANCEIDLEEXPIRE { Released = true });
+            }
         }
     }
 
@@ -165,12 +196,14 @@ internal sealed class InstanceContainer(ulong instanceOwnerId, bool removeWhenEm
     }
 
     private IActorRef CreateZone(string zoneName) {
-        var zoneActorName = SanitizeZoneName(zoneName);
         var zoneId = GetNextDynamicZoneId();
+        // Named with its zone id as well: a fresh copy of a room (a sigil room entered again) is made while the
+        // copy it replaces may still be stopping, and two children cannot share a name.
+        var zoneActorName = $"{SanitizeZoneName(zoneName)}-{zoneId}";
         _zoneDynamicIds[zoneName] = zoneId;
 
         // Every zone created under an instance container is, by definition, instanced.
-        var zone = Context.ActorOf(Zone.Core.Zone.Props(zoneName, zoneId, true, _questProgress), zoneActorName);
+        var zone = Context.ActorOf(Zone.Core.Zone.Props(zoneName, zoneId, true, _questProgress, _instanceOwnerId), zoneActorName);
 
         // Log the new zone creation.
         Logger.Information("Game world created new zone: {ZoneName}",

@@ -192,6 +192,12 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
     public QueuedCombatAction GetQueuedAction(CombatDuelSubCircle caster)
         => _queuedCombatActions.FirstOrDefault(a => a.SpellCaster == caster);
 
+    /// <summary>
+    /// Drops the move a caster queued this round (a minion dismissed during planning).
+    /// </summary>
+    public void RemoveQueuedAction(CombatDuelSubCircle caster)
+        => _queuedCombatActions.RemoveAll(a => a.SpellCaster == caster);
+
     private bool IsActing(CombatDuelSubCircle circle)
         => ActingTeam is null || circle.OccupiedTeam == ActingTeam;
 
@@ -242,6 +248,14 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
         var instantCinematics = _subCircles[0]._duelActor.CheatInstantCinematics;
 
         foreach (var action in _queuedCombatActions) {
+            // A caster that left the duel after queuing its move (a dismissed minion) has no participant: skip it.
+            if (!action.SpellCaster.Occupied) {
+                Logger.Debug("Duel {0} | Slot {1} | Caster left the duel. Skipping action.",
+                    Logger.Args(_duel.m_duelID.Full, action.SpellCaster.SlotIndex));
+
+                continue;
+            }
+
             // If the caster is dead, skip this action.
             if (!action.SpellCaster.IsAlive) {
                 Logger.Debug("Duel {0} | Slot {1} | Caster is dead. Skipping action.",
@@ -492,15 +506,15 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
         return hitChance <= spellAccuracy;
     }
 
-    private static void DoSpellCastConsequences(CombatDuelSubCircle caster, CombatAction action) {
-        if (action.m_spell is null) {
-            return;
-        }
-
+    /// <summary>
+    /// Spends a card played from the hand (cast, or used to enchant another): a treasure card is permanently consumed
+    /// (and removed from the player's saved cards and deck), a regular spell is discarded and returns on reshuffle.
+    /// </summary>
+    internal static void SpendCard(CombatDuelSubCircle caster, Spell spell) {
         // Treasure cards are permanently consumed on successful cast.
         // Regular spells are discarded and return to the deck on reshuffle.
-        if (action.m_spell.m_treasureCard) {
-            var consumedTemplateId = caster.ConsumeFromVault(action.m_spell);
+        if (spell.m_treasureCard) {
+            var consumedTemplateId = caster.ConsumeFromVault(spell);
             if (consumedTemplateId != 0 && caster._wizard != null && !caster.IsSandboxed) {
                 // Persist the removal from the player's treasure card book.
                 caster._wizard.SpellbookBehavior.RemoveTreasureCard(consumedTemplateId);
@@ -530,8 +544,16 @@ public class CombatResolver(Duel duel, CombatDuelSubCircle[] actorSubCircles) {
             }
         }
         else {
-            caster.DiscardCard(action.m_spell);
+            caster.DiscardCard(spell);
         }
+    }
+
+    private static void DoSpellCastConsequences(CombatDuelSubCircle caster, CombatAction action) {
+        if (action.m_spell is null) {
+            return;
+        }
+
+        SpendCard(caster, action.m_spell);
 
         // Deduce the player's mana by the rank of the spell.
         // The client sync is delayed to prevent revealing if a spell fizzles or not

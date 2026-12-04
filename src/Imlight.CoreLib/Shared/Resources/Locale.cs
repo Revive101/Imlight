@@ -141,6 +141,27 @@ internal class Locale : RootDirectoryResourceSingleton<Locale>, IMemoryStreamDis
     }
 
     /// <summary>
+    /// Finds the key of a string by its English text.
+    /// </summary>
+    /// <param name="tableName">The table to search (e.g., "GUI").</param>
+    /// <param name="text">The exact text.</param>
+    /// <returns>The full key (e.g., "GUI_00000002"), or null if no string in the table has that text.</returns>
+    public static string FindKey(string tableName, string text) {
+        if (string.IsNullOrEmpty(text) || !s_data.TryGetValue(tableName, out var table)) {
+            return null;
+        }
+
+        string found = null;
+        foreach (var (key, value) in table) {
+            if (value == text && (found is null || string.CompareOrdinal(key, found) < 0)) {
+                found = key;
+            }
+        }
+
+        return found is null ? null : $"{tableName}_{found}";
+    }
+
+    /// <summary>
     /// Retrieves the first and last name keys for a full name entry.
     /// </summary>
     /// <param name="fullNameKey">The full key (e.g., "WC-NPCs_00000024") of the full name entry.</param>

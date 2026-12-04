@@ -42,6 +42,8 @@
  */
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Akka.Actor;
 using Imcodec.CoreObject;
 using Imcodec.Cryptography;
@@ -61,6 +63,31 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
     private const int CANTRIP_CAST_TIME = 3;
 
     private readonly TimeSpan _cantripCastTimeSpan = TimeSpan.FromSeconds(CANTRIP_CAST_TIME);
+
+    // How long the player's cantrip animations play: the duration of their NiSequenceData (frequency 1, played once),
+    // in _Shared-WorldData.wad Character/Players/Animations/<name>.kf. A cast's quest event waits for them.
+    private const double CAST_SECONDS = 4.367;   // P_B_Cantrip_Cast_01: every cantrip cast plays it first (the client
+                                                 // names only this cast animation, with FX_P_B_Cantrip_Casting_01)
+
+    private static readonly Dictionary<string, double> s_emoteSeconds = new(StringComparer.OrdinalIgnoreCase) {
+        ["P_B_Cantrip_Emote_Backflip"] = 7.533,
+        ["P_B_Cantrip_Emote_Floating"] = 7.533,
+        ["P_B_Cantrip_Emote_Reclining"] = 7.533,
+        ["P_B_Cantrip_Emote_Spellbook"] = 4.967,
+    };
+
+    /// <summary>
+    /// How long the cast plays: the cast animation, then the cantrip's own emote animation if it has one (Flip:
+    /// 4.367 + 7.533 s). A ritual is counted from the moment its target is chosen, when its cast starts.
+    /// </summary>
+    private static TimeSpan AnimationTime(CantripsSpellTemplate cantrip) {
+        var emote = cantrip.m_cantripsSpellEffect != CantripsSpellEffect.CSE_Ritual
+            && cantrip.m_animationNames is { Count: > 0 } names
+            && s_emoteSeconds.TryGetValue(names[0].ToString(), out var seconds) ? seconds : 0;
+
+        return TimeSpan.FromSeconds(CAST_SECONDS + emote);
+    }
+
     private readonly CoreObjectSerializer _effectSerializer = new(
         behaviors: SerializerFlags.None
     );
@@ -72,6 +99,9 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
     private void ReceiveCantripSpellCast(CANTRIPSMESSAGES_57_PROTOCOL.MSG_CANTRIPSSPELLCAST message) {
         var wizard = GetActiveWizard();
         CantripsSpellTemplate cantrip = CantripFactory.CreateCantripTemplateFromId(message.SpellTemplateID);
+        if (cantrip is null) {
+            return;
+        }
 
         // Rituals require a target to be selected first, so don't use energy here
         if (cantrip.m_cantripsSpellEffect != CantripsSpellEffect.CSE_Ritual) {
@@ -106,6 +136,7 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
         }
 
         ZoneBroadcast(castEffect, isSelfless: false);
+        PostCastQuestEvent(cantrip);
     }
 
     [MessageHandler(typeof(CANTRIPSMESSAGES_57_PROTOCOL.MSG_CASTRITUAL))]
@@ -117,6 +148,10 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
         }
 
         SendToSocket(message);
+        if (message.TargetObjectID != 0
+            && CantripFactory.CreateCantripTemplateFromId((uint) message.SpellTemplateID) is { } cantrip) {
+            CastRitualOnTarget(message.TargetObjectID, cantrip);
+        }
     }
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONETRANSFER))]
@@ -179,29 +214,103 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
         }
     }
 
+    /// <summary>
+    /// The ritual's target, a zone object with a RitualObjectBehavior, counts the cast (RitualObjectComponent) once the
+    /// cast's animation has played, so the quest's next words wait for it.
+    /// </summary>
+    private void CastRitualOnTarget(ulong targetId, CantripsSpellTemplate cantrip) {
+        var response = AskOtherService<ZONE_102_PROTOCOL.MSG_QUERYZONEENTITYRSP>(new ZONE_102_PROTOCOL.MSG_QUERYZONEENTITY {
+            GlobalID = targetId
+        });
+        if (response?.ZoneObject?.SelfRef is not { } target) {
+            return;
+        }
+
+        Context.System.Scheduler.ScheduleTellOnce(AnimationTime(cantrip), target, new ZONE_102_PROTOCOL.MSG_RITUALCAST {
+            PlayerActor = SessionActor.ActorRef,
+            PlayerGameObject = GetActiveGameObject(),
+            PlayerWizard = GetActiveWizard(),
+            CantripName = cantrip.m_name.ToString(),
+        }, Self);
+        PostCastQuestEvent(cantrip);
+    }
+
+    /// <summary>
+    /// A cast cantrip is a quest event named after it ("CantripAirSomersault" for Flip), so a goal can wait for one.
+    /// Imlight's own convention: no retail data says how live completes such a goal. It is posted once the cast's
+    /// animation has played, so the goal's words do not cover the Flip.
+    /// </summary>
+    private void PostCastQuestEvent(CantripsSpellTemplate cantrip) {
+        if (cantrip.m_name.IsEmpty) {
+            return;
+        }
+
+        Context.System.Scheduler.ScheduleTellOnce(AnimationTime(cantrip), SessionActor.ActorRef,
+            new ZONE_102_PROTOCOL.MSG_ZONEEVENTFORQUESTS { EventName = cantrip.m_name.ToString() }, Self);
+    }
+
     private bool CastCantrip(uint spellTemplateID) {
         var wizard = GetActiveWizard();
         CantripsSpellTemplate cantrip = CantripFactory.CreateCantripTemplateFromId(spellTemplateID);
 
+        // The template is shared by every player: a cast out of energy reports none used, without changing it.
         bool hasEnergy = UseEnergy(wizard, cantrip.m_energyCost);
-        byte outOfEnergy = 0;
-        if (!hasEnergy) {
-            cantrip.m_energyCost = 0;
-            outOfEnergy = 1;
-        }
-
         var cantripResponse = new CANTRIPSMESSAGES_57_PROTOCOL.MSG_CANTRIPSRESPONSE {
-            EnergyUsed = (uint) cantrip.m_energyCost,
+            EnergyUsed = hasEnergy ? (uint) cantrip.m_energyCost : 0,
             CooldownSeconds = (uint) cantrip.m_cooldownSeconds,
-            OutOfEnergy = outOfEnergy
+            OutOfEnergy = (byte) (hasEnergy ? 0 : 1)
         };
         SendToSocket(cantripResponse);
 
-        if (!hasEnergy) {
-            return false;
+        if (hasEnergy) {
+            AwardCantripXP(wizard, cantrip);
         }
-        return true;
+
+        return hasEnergy;
     }
+
+    /// <summary>
+    /// Cantrip XP, as live gives it: only a cantrip of the wizard's own cantrip rank earns any, as much as its energy
+    /// cost. The XP is a running total, as the client reads it: rank n ends once the total reaches the CantripXPConfig
+    /// m_xpToLevel of ranks 0 to n added up (50, then 150, 350, ...), and the client shows the XP past the ranks below
+    /// ("Cantrip XP $CURRENT$/$TOTAL$"). Reaching it raises the rank (the client says "$NAME$ is cantrip level $LEVEL$!")
+    /// and awards that rank's badge, which the higher cantrips' purchase requirements ask for (Level02-Cantrips, ...).
+    /// </summary>
+    private void AwardCantripXP(Wizard wizard, CantripsSpellTemplate cantrip) {
+        int rank = wizard.GameStats.m_cantripLevel;
+        if (rank <= 0 || rank >= CantripFactory.GetMaxCantripLevel() || cantrip.m_spellRank?.m_spellRank != rank
+            || cantrip.m_energyCost <= 0) {
+            return;
+        }
+
+        int xp = wizard.GameStats.m_cantripXP + cantrip.m_energyCost;
+        int rankEnd = Enumerable.Range(0, rank + 1).Sum(level => CantripFactory.GetCantripLevelInfo(level)?.m_xpToLevel ?? 0);
+        if (xp >= rankEnd) {
+            rank++;
+            wizard.UpdateCantripLevel((byte) rank);
+            SendToSocket(new CANTRIPSMESSAGES_57_PROTOCOL.MSG_CANTRIPLEVELUP {
+                GlobalID = wizard.GameObjectID,
+                NewLevel = rank,
+            });
+            SessionActor.ActorRef.Tell(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT {
+                Kind = BadgeEventKind.Award,
+                BadgeId = StringHash.Compute($"Level{rank:00}-Cantrips"),
+            }, Self);
+        }
+
+        wizard.UpdateCantripXP(xp);
+        SendCantripState(SessionActor.ActorRef, wizard);
+    }
+
+    /// <summary>
+    /// Tells the client the wizard's cantrip XP and rank as they are saved now.
+    /// </summary>
+    internal static void SendCantripState(IActorRef session, Wizard wizard)
+        => session.Tell(new CANTRIPSMESSAGES_57_PROTOCOL.MSG_UPDATECANTRIPXP {
+            GlobalID = wizard.GameObjectID,
+            XP = wizard.GameStats.m_cantripXP,
+            Level = wizard.GameStats.m_cantripLevel,
+        });
 
     private bool UseEnergy(Wizard wizard, int energyCost) {
         var newEnergy = wizard.PetOwnerBehavior.Energy - energyCost;
@@ -242,9 +351,13 @@ internal class CantripService(SessionActor sessionActor) : MessageService(sessio
     }
 
     private void CastTeleportCantrip(CantripsSpellTemplate cantrip) {
+        // "<zone>" lands at the zone's start; "<zone>=<location>" at that location (Teleport to Buttersfield:
+        // "Wysteria/PA_Hub=Target_TeleportToHampshireButtersfield").
+        string destination = cantrip.m_effectParameter.ToString();
+        int split = destination.IndexOf('=');
         var tpmsg = new ZONE_102_PROTOCOL.MSG_ZONETRANSFER {
-            DestinationLocation = "Start",
-            DestinationZone = cantrip.m_effectParameter,
+            DestinationLocation = split < 0 ? "Start" : destination[(split + 1)..],
+            DestinationZone = split < 0 ? destination : destination[..split],
             SendToClient = true,
             OwnerCharId = GetActiveWizard().CharId
         };

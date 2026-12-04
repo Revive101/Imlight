@@ -21,20 +21,25 @@
  *
  * PURPOSE:
  * Validated, indexed view of the SpiralDB badge definitions: lookups by id and name, per-filter order and
- * totals, counter families and the auto-add records.
+ * totals, kill counter families and the badges awarded by their requirements.
  *
  * USAGE EXAMPLE:
  * if (BadgeCatalog.Current.TryGet(badgeId, out var definition)) { ... }
  *
  * NOTE:
- * Built once on first use, after SpiralDB.Load() ran at boot (it loads the badge definitions and the quest templates the earnable set reads). The instance never changes, so any actor may read it.
+ * Built once on first use, after SpiralDB.Load() ran at boot. The instance never changes, so any actor may read it.
  * A record with a bad name hash, a repeated Index, no filter or an unknown required badge is skipped with a warning.
+ * Badges are earned as the client's badge templates say (SpiralDB carries a copy of them):
+ * a badge with mob adjectives counts kills of mobs that have one, toward its target (one kill when it has none);
+ * a badge with requirements and no adjectives is awarded once they are met; any other badge is awarded by
+ * something else, such as a quest result or another badge's results. The pet hatching badges, which the client counts
+ * with a requirement kind Imcodec cannot read, are counted here instead (PETS_HATCHED).
  *
  * TODO:
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -42,7 +47,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using Imcodec.Cryptography;
-using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
 using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.World;
@@ -54,6 +58,20 @@ internal sealed class BadgeCatalog {
     internal const string NO_TITLE_BADGE_NAME = "NoTitle";
     internal static readonly uint s_noTitleId = StringHash.Compute(NO_TITLE_BADGE_NAME);
 
+    /// <summary>
+    /// The count event of an egg hatching, toward the "Hatch N pets" badges.
+    /// </summary>
+    internal const string PETS_HATCHED = "PetsHatched";
+
+    // The "Hatch N pets" badges, counted under PETS_HATCHED, with their targets: the client counts these with a
+    // requirement kind Imcodec cannot read, and their records have no target.
+    private static readonly Dictionary<string, int> s_petsHatchedTargets = new(StringComparer.Ordinal) {
+        ["PetHatching-01"] = 10,
+        ["PetHatching-02"] = 50,
+        ["PetHatching-03"] = 100,
+        ["PetHatching-04"] = 1000,
+    };
+
     private static readonly Lock s_lock = new();
 
     private readonly Dictionary<uint, BadgeDefinition> _byId = [];
@@ -61,38 +79,54 @@ internal sealed class BadgeCatalog {
     private readonly Dictionary<uint, BadgeFilter> _filtersById = [];
     private readonly Dictionary<string, List<BadgeDefinition>> _familiesByCounterKey = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _counterKeysByAdjective = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<uint> _earnable = [];
 
     internal bool IsReady { get; private set; }
     internal int Count => Records.Count;
     internal IReadOnlyList<BadgeDefinition> Records { get; private set; } = [];
     internal IReadOnlyList<BadgeFilter> Filters { get; private set; } = [];
-    internal IReadOnlyList<BadgeDefinition> AutoAddRecords { get; private set; } = [];
+    internal IReadOnlyList<BadgeDefinition> RequirementRecords { get; private set; } = [];
 
     internal sealed record BadgeFilter(uint Id, string Name, int Total, int ExtraCredit);
 
     internal static BadgeCatalog Current {
         get {
             lock (s_lock) {
-                return field ??= Create(BadgeDefinitionCollection.GetAll(), QuestTemplateCollection.GetAllQuests());
+                return field ??= Create(BadgeDefinitionCollection.GetAll());
             }
         }
     }
 
-    internal static BadgeCatalog Create(IEnumerable<BadgeDefinition> definitions) 
-        => Create(definitions, []);
-
-    internal static BadgeCatalog Create(IEnumerable<BadgeDefinition> definitions, IEnumerable<QuestTemplate> quests) {
+    internal static BadgeCatalog Create(IEnumerable<BadgeDefinition> definitions) {
         var catalog = new BadgeCatalog();
-        catalog.Build(definitions, quests);
+        catalog.Build(definitions);
 
         return catalog;
     }
 
     internal static string GetCounterKey(BadgeDefinition definition)
-        => !string.IsNullOrEmpty(definition.RegistryName) ? definition.RegistryName
+        => PetsHatchedTarget(definition) is not null ? PETS_HATCHED
+            : !string.IsNullOrEmpty(definition.RegistryName) ? definition.RegistryName
             : !string.IsNullOrEmpty(definition.ProgressInfo) ? definition.ProgressInfo
             : definition.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The count a counted badge needs: its target, or one for a kill badge with none (a boss defeated once).
+    /// </summary>
+    internal static int GetTarget(BadgeDefinition definition)
+        => PetsHatchedTarget(definition) ?? Math.Max(1, definition.Max);
+
+    internal static bool IsKillBadge(BadgeDefinition definition)
+        => NonEmpty(definition.Adjectives).Any();
+
+    // The adjectives whose events count toward the badge.
+    private static IEnumerable<string> CountedAdjectives(BadgeDefinition definition)
+        => PetsHatchedTarget(definition) is not null ? [PETS_HATCHED] : NonEmpty(definition.Adjectives);
+
+    private static IEnumerable<string> NonEmpty(IEnumerable<string> adjectives)
+        => adjectives.Where(a => !string.IsNullOrEmpty(a));
+
+    private static int? PetsHatchedTarget(BadgeDefinition definition)
+        => definition.Name is { } name && s_petsHatchedTargets.TryGetValue(name, out var target) ? target : null;
 
     internal static uint GetFilterId(BadgeDefinition definition)
         => StringHash.Compute(definition.Filter);
@@ -105,9 +139,6 @@ internal sealed class BadgeCatalog {
 
         return !string.IsNullOrEmpty(name) && _byId.TryGetValue(StringHash.Compute(name), out definition);
     }
-
-    internal bool IsEarnable(uint id)
-        => _earnable.Contains(id);
 
     internal bool TryGetFilter(uint filterId, out BadgeFilter filter)
         => _filtersById.TryGetValue(filterId, out filter);
@@ -126,9 +157,7 @@ internal sealed class BadgeCatalog {
 
     internal IEnumerable<string> CounterKeys => _familiesByCounterKey.Keys;
 
-    internal int EarnableCount => _earnable.Count;
-
-    private void Build(IEnumerable<BadgeDefinition> definitions, IEnumerable<QuestTemplate> quests) {
+    private void Build(IEnumerable<BadgeDefinition> definitions) {
         var accepted = Validate(definitions);
         RemoveUnknownRequirements(accepted);
 
@@ -139,12 +168,13 @@ internal sealed class BadgeCatalog {
 
         BuildFilters();
         BuildCounters();
-        AutoAddRecords = [.. Records.Where(d => d.AutoAdd && d.Requirements is not null)];
-        BuildEarnable(quests);
+        // A kill badge's requirements decide whether a kill counts (BadgeService), not whether it is awarded.
+        RequirementRecords = [.. Records.Where(d => d.Requirements is not null && (d.AutoAdd || !IsKillBadge(d)))];
 
         IsReady = Records.Count > 0 && _byId.ContainsKey(s_noTitleId);
         if (IsReady) {
-            Logger.Information("Badge catalog: {0} of {1} badges can be earned.", Logger.Args(EarnableCount, Records.Count));
+            Logger.Information("Badge catalog: {0} badges, {1} kill counters, {2} awarded by their requirements.",
+                Logger.Args(Records.Count, _familiesByCounterKey.Count, RequirementRecords.Count));
 
             return;
         }
@@ -243,50 +273,15 @@ internal sealed class BadgeCatalog {
         Filters = [.. filters.OrderBy(f => f.Id)];
     }
 
-    private void BuildEarnable(IEnumerable<QuestTemplate> quests) {
-        // A badge is earnable when Imlight has a way to award it: a kill counter,
-        // an auto-add rule, a quest result or another earnable badge's result.
-        var killCounterKeys = _counterKeysByAdjective.Values.SelectMany(keys => keys).ToHashSet(StringComparer.Ordinal);
-        var questAwarded = QuestBadgeAwards.Find(quests).Select(StringHash.Compute).ToHashSet();
-        var autoAdded = AutoAddRecords.Select(d => d.Id).ToHashSet();
-
-        foreach (var definition in Records.Where(d => !d.Retired)) {
-            var hasKillCounter = definition.Max > 0 && killCounterKeys.Contains(GetCounterKey(definition));
-            if (hasKillCounter || autoAdded.Contains(definition.Id) || questAwarded.Contains(definition.Id)) {
-                _earnable.Add(definition.Id);
-            }
-        }
-
-        while (AddAwardedByEarnable()) { }
-    }
-
-    private bool AddAwardedByEarnable() {
-        var added = false;
-        foreach (var definition in Records.Where(d => d.CompleteResults is not null && _earnable.Contains(d.Id))) {
-            foreach (var name in QuestBadgeAwards.Find(definition.CompleteResults)) {
-                added |= TryAddEarnable(name);
-            }
-        }
-
-        return added;
-    }
-
-    private bool TryAddEarnable(string badgeName) {
-        if (!_byId.TryGetValue(StringHash.Compute(badgeName), out var awarded)) {
-            return false;
-        }
-
-        return !awarded.Retired && _earnable.Add(awarded.Id);
-    }
-
     private void BuildCounters() {
-        foreach (var definition in Records.Where(d => d.Max > 0)) {
+        foreach (var definition in Records) {
+            var adjectives = CountedAdjectives(definition).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (definition.Max <= 0 && adjectives.Count == 0) {
+                continue;
+            }
+
             var key = GetCounterKey(definition);
             GetOrAdd(_familiesByCounterKey, key).Add(definition);
-
-            var adjectives = definition.Adjectives
-                                       .Where(a => !string.IsNullOrEmpty(a))
-                                       .Distinct(StringComparer.OrdinalIgnoreCase);
             foreach (var adjective in adjectives) {
                 var keys = GetOrAdd(_counterKeysByAdjective, adjective);
                 if (!keys.Contains(key)) {
@@ -296,7 +291,7 @@ internal sealed class BadgeCatalog {
         }
 
         foreach (var family in _familiesByCounterKey.Values) {
-            family.Sort((a, b) => a.Max != b.Max ? a.Max.CompareTo(b.Max) : a.Id.CompareTo(b.Id));
+            family.Sort((a, b) => (GetTarget(a), a.Id).CompareTo((GetTarget(b), b.Id)));
         }
     }
 

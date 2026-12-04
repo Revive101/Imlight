@@ -20,7 +20,7 @@
  * ========================================================================
  *
  * PURPOSE:
- * Changes a character's stored badge state (counters, awards, auto-add rechecks) 
+ * Changes a character's stored badge state (counters, awards, requirement rechecks) 
  * and reports which badges the client has to be told about.
  *
  * USAGE EXAMPLE:
@@ -34,7 +34,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/22/2026
  */
 
 using System;
@@ -93,7 +93,7 @@ internal sealed class BadgeEngine(Wizard wizard, BadgeCatalog catalog) {
             return;
         }
 
-        var top = (ulong) family[^1].Max;
+        var top = (ulong) BadgeCatalog.GetTarget(family[^1]);
         var current = _state.Counters.GetValueOrDefault(counterKey);
         var updated = amount >= top - Math.Min(current, top) ? top : current + amount;
         if (updated != current) {
@@ -101,7 +101,7 @@ internal sealed class BadgeEngine(Wizard wizard, BadgeCatalog catalog) {
             _stateChanged = true;
         }
 
-        foreach (var tier in family.Where(t => updated >= (ulong) t.Max)) {
+        foreach (var tier in family.Where(t => updated >= (ulong) BadgeCatalog.GetTarget(t))) {
             Complete(tier);
         }
     }
@@ -116,7 +116,7 @@ internal sealed class BadgeEngine(Wizard wizard, BadgeCatalog catalog) {
         bool awarded;
         do {
             awarded = false;
-            foreach (var definition in catalog.AutoAddRecords) {
+            foreach (var definition in catalog.RequirementRecords) {
                 if (BadgeView.IsComplete(_state, definition) || definition.Retired) {
                     continue;
                 }

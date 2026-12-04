@@ -35,7 +35,7 @@
  * - A change that also moves an item to or from a backpack passes its own save, which writes both in one transaction.
  * - Stored items are never changed in place; an update replaces the item. A change names the item by its id,
  *   which survives a renumbering; the result carries the blob, slot and patch GID of the moment.
- * - The house has one live blob per kind (HousingItems.LiveSubTypes): plain objects, pets and mounts. The kind is not stored: it
+ * - The house has one live blob per kind (HousingItems.LiveSubTypes): plain objects, pets, mounts and Monstrodomes. The kind is not stored: it
  *   is derived from the item's template whenever the house is loaded. Each blob has its own base, revision and slot table:
  *   GID id = base + slot, and a removed item leaves a null slot, so the numbers in later patches stay valid. The tables are
  *   built, with new bases and revisions no client has seen, when the state is created, and a table again when it is full.

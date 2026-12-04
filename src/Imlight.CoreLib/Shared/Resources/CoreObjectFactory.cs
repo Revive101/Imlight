@@ -123,6 +123,13 @@ public class CoreObjectFactory : RootSingleResourceSingleton<CoreObjectFactory>,
             var behaviorHash = StringHash.Compute(behaviorTemplate.m_behaviorName);
             var behaviorInstance = BehaviorCache.AllocateBehavior(behaviorHash);
 
+            // A behavior the client keeps in no class of its own (InteractableBehavior) is a plain BehaviorInstance there.
+            // Only an item is given one: an item with a null behavior desyncs the client, and world objects keep theirs.
+            if (behaviorInstance is null && coreObject is WizClientObjectItem
+                    && BehaviorCache.IsClasslessBehavior(behaviorHash)) {
+                behaviorInstance = new BehaviorInstance();
+            }
+
             if (behaviorInstance is null) {
                 coreObject.m_inactiveBehaviors.Add(null);
 

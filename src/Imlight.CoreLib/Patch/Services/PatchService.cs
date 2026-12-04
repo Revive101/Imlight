@@ -41,7 +41,10 @@ internal class PatchService(SessionActor sessionActor) : MessageService(sessionA
             ListFileSize = rsp.Size,
             ListFileCRC = rsp.CRC,
             ListFileURL = rsp.URL,
-            ListFileType = 1, // This causes the client to fail parsing the file if it is not 1. Do not change !
+            // How the client reads the list: 1 is the XML reader (it opens LatestFileList.xml), 2 the binary reader
+            // (LatestFileList.bin). The list sent is the .bin, so it must be 2: with 1 the client finds no list,
+            // fails every patch and cannot fetch the files its wads only hold the headers of.
+            ListFileType = 2,
             ListFileTime = rsp.FileTime,
             URLPrefix = rsp.URLPrefix,
             URLSuffix = rsp.URLSuffix,

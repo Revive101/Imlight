@@ -322,7 +322,7 @@ internal static class LevelUpElixirHelper {
 
         sendToSocket(new QUEST_MESSAGES_52_PROTOCOL.MSG_SENDQUEST {
             QuestID = questInstance.ID,
-            QuestNameID = StringHash.Compute(qTemplate.m_questName),
+            QuestNameID = Madlibs.GoalNameIds.Of(qTemplate),
             QuestType = 0,
             QuestLevel = qTemplate.m_questLevel,
             QuestTitle = qTemplate.m_questTitle,

@@ -25,7 +25,10 @@ using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Requirements;
+using Imlight.CoreLib.Game.Requirements.Contexts;
 using Imlight.CoreLib.Game.Results;
+using Imlight.CoreLib.Game.Spells;
 using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
@@ -71,6 +74,21 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
         m_tutorialStage = 0,
     };
 
+    private const string TUTORIAL_FINALE_ZONE_NAME_CONTENTS = "WC_Headmistress_House";
+
+    private static bool IsTutorialFinaleZone(string zoneName)
+        => zoneName?.Contains(TUTORIAL_FINALE_ZONE_NAME_CONTENTS) == true;
+
+    private static bool IsTutorialFinaleDone(Wizard wizard)
+        => wizard.HasCompletedQuest(TUTORIAL_INTRO_QUEST_NAME)
+        || wizard.QuestBehavior.CurrentQuestInstances.Any(q => q?.QuestName == TUTORIAL_INTRO_QUEST_NAME
+                                                              && q.IsGoalCompleted(TUTORIAL_INTRO_GOAL_NAME));
+
+    private static void LogDroppedCommand(GAME_5_PROTOCOL.MSG_SERVERTUTORIALCOMMAND msg, string reason)
+        => Logger.Debug("Dropped a tutorial command because {Reason}: quest to add '{QuestToAdd}', quest to remove "
+                        + "'{QuestToRemove}', goal to complete '{GoalToComplete}', event to post '{EventToPost}', action '{Action}'.",
+            Logger.Args(reason, msg.QuestToAdd, msg.QuestToRemove, msg.GoalToComplete, msg.EventToPost, msg.Action));
+
     private static bool IsTutorialZone(string zoneName)
         => zoneName.Contains(TUTORIAL_EXTERIOR_ZONE_NAME_CONTENTS)
             || zoneName.Contains(TUTORIAL_INTERIOR_ZONE_NAME_CONTENTS);
@@ -80,6 +98,16 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
 
     [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_ATTACH))]
     private void ReceivePostAttach(GAME_5_PROTOCOL.MSG_ATTACH msg) {
+        if (!IsTutorialZone(msg.ZoneName.ToString())) {
+            return;
+        }
+
+        // The client starts the tutorial from this send, at the stage it carries. The character is often not
+        // known to this service yet (the attach service registers it while handling this message), so the saved
+        // stage is read from the stored character; a new character has none and starts at 0.
+        var attachingWizard = GetActiveWizard() ?? WizardCollection.GetCharacterUnloaded(msg.CharID);
+        _tutorialInfo.m_tutorialStage = attachingWizard?.TutorialStage ?? 0;
+
         if (!_serializer.Serialize(_tutorialInfo,
                                    PropertyFlags.Prop_Transmit | PropertyFlags.Prop_AuthorityTransmit,
                                    out var tutorialInfoBuffer)) {
@@ -88,9 +116,6 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
             return;
         }
 
-        if (!IsTutorialZone(msg.ZoneName.ToString())) {
-            return;
-        }
         var tutorialMsg = new GAME_5_PROTOCOL.MSG_TUTORIALS() {
             GlobalID = 1,
             Remove = 0,
@@ -121,6 +146,9 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
             return;
         }
 
+        _tutorialInfo.m_tutorialStage = wizard.TutorialStage;
+        Logger.Debug("Sent the tutorial at stage {Stage} to {Wizard}.",
+            Logger.Args(_tutorialInfo.m_tutorialStage, wizard.PlayerNameBehavior.GetWizardName()));
         if (!_serializer.Serialize(_tutorialInfo,
                                    PropertyFlags.Prop_Transmit | PropertyFlags.Prop_AuthorityTransmit,
                                    out var tutorialInfoBuffer)) {
@@ -152,10 +180,17 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
         }
 
         // Only allow tutorial commands inside the tutorial zones, and only before the tutorial quest is complete.
-        if (!IsTutorialZone(wizard.Zone)) {
+        // The tutorial's last command (its finale: Tutorial_Intro, which equips the starter deck and teaches the
+        // school spell) can arrive after the teleport to the Headmistress's house, so it is taken there too until
+        // the finale is done.
+        if (!IsTutorialZone(wizard.Zone) && !(IsTutorialFinaleZone(wizard.Zone) && !IsTutorialFinaleDone(wizard))) {
+            LogDroppedCommand(msg, $"the character is in {wizard.Zone}");
+
             return;
         }
         if (wizard.HasCompletedQuest(TUTORIAL_QUEST_NAME)) {
+            LogDroppedCommand(msg, $"{TUTORIAL_QUEST_NAME} is complete");
+
             return;
         }
 
@@ -274,8 +309,13 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
     }
 
     private void RemoveQuestAndClearFromJournal(Wizard wizard, string questName) {
+        // The tutorial removes its quests before adding them, so most removals find nothing to remove.
         var instance = wizard.QuestBehavior.CurrentQuestInstances.FirstOrDefault(q => q.QuestName == questName);
-        var questId = instance?.ID ?? 0;
+        if (instance is null) {
+            return;
+        }
+
+        var questId = instance.ID;
         wizard.RemoveQuest(questName);
 
         var template = QuestTemplateCollection.GetQuestByName(questName);
@@ -296,7 +336,6 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
             wizard.TutorialStage = 99;
             RemoveControlQuests(wizard);
             CompleteTutorialIntro(wizard, playerObj);
-            EquipStarterWandAndDeck(wizard);
             Teleport(ConfigurationManager.Settings["Character.StartingZone"]);
 
             return true;
@@ -399,10 +438,8 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
                 zoneActor: SessionActor.GetZoneActor()
             );
 
-            // The intro quest is the shared finale for the tutorial and the skip flow;
-            // the starter wand and deck must be equipped in both.
             if (goalInstance.quest.QuestName == TUTORIAL_INTRO_QUEST_NAME) {
-                EquipStarterWandAndDeck(wizard);
+                FinishTutorialFinale(wizard, playerObj, goalTemplate);
             }
 
             return removeSuccess;
@@ -491,7 +528,78 @@ internal sealed class TutorialService(SessionActor sessionActor) : MessageServic
             zoneActor: SessionActor.GetZoneActor()
         );
 
+        FinishTutorialFinale(wizard, playerObj, goalTemplate);
+
         return removeSuccess;
+    }
+
+    /// <summary>
+    /// The server's part of the finale, the same for both routes once Tutorial_Intro's goal is done: equip the
+    /// starter wand and deck, put the school spell in the deck, and complete Tutorial_Intro.
+    /// </summary>
+    private void FinishTutorialFinale(Wizard wizard, CoreObject playerObj, GoalTemplate finale) {
+        EquipStarterWandAndDeck(wizard);
+        FillStarterDeck(wizard, playerObj, finale);
+        CompleteTutorialIntroIfDone(wizard);
+    }
+
+    /// <summary>
+    /// Completes Tutorial_Intro, the tutorial's finale, once its goal is done; without this it stayed active for
+    /// good (hidden, but listed by the quest commands). Only the finale: the tutorial's other quests drive its
+    /// scenes and must stay as the client left them, or a player re-entering the tutorial gets none of them.
+    /// Also run on login, for characters the tutorial left it active on.
+    /// </summary>
+    internal static void CompleteTutorialIntroIfDone(Wizard wizard) {
+        var quest = wizard.QuestBehavior.CurrentQuestInstances.FirstOrDefault(q => q?.QuestName == TUTORIAL_INTRO_QUEST_NAME);
+        if (quest is not null && quest.GoalProgress.Length > 0 && quest.GoalProgress.All(g => g.IsGoalCompleted())
+            && wizard.CompleteQuest(TUTORIAL_INTRO_QUEST_NAME)) {
+            Logger.Debug("Completed {Quest} of character {CharId}.", Logger.Args(TUTORIAL_INTRO_QUEST_NAME, wizard.CharId));
+        }
+    }
+
+    // Copies of the school spell a new wizard's deck starts with, as the client puts them there after a skip.
+    private const int STARTER_DECK_SPELL_COPIES = 3;
+
+    /// <summary>
+    /// Puts the school spell the finale teaches into the starter deck (three copies), when the deck is empty, as
+    /// retail's server did. Both routes: after a skip the client also tries
+    /// this itself on arriving in the Headmistress's house (refused, the deck is full by then), and after the
+    /// full tutorial it never does, as the finale only arrives once the player is there.
+    /// </summary>
+    private void FillStarterDeck(Wizard wizard, CoreObject playerObj, GoalTemplate finale) {
+        var deck = wizard.EquipmentBehavior.EquippedItems.FirstOrDefault(item =>
+            ItemHelper.GetItemTemplate(item) is { } template && ItemHelper.GetItemSlot(template)?.SlotType == EquipmentSlotType.Deck);
+        if (deck is null || wizard.SpellbookBehavior.SpellList is { Count: > 0 }) {
+            return;
+        }
+
+        // The finale's spells are school-gated; the ones whose requirements hold are this wizard's. They are
+        // taught here so the deck can take them now; the finale's own results then find them known.
+        var spells = finale.m_completeResults?.m_results?
+            .OfType<ResLearnSpell>()
+            .Where(spell => spell.m_requirements is null || RequirementDispatcher.EvaluateRequirements(
+                spell.m_requirements,
+                new GenericRequirementContext(spell.m_requirements, SessionActor.ActorRef, playerObj, wizard,
+                    SessionActor.GetZoneActor(), TUTORIAL_INTRO_QUEST_NAME, TUTORIAL_INTRO_GOAL_NAME, null)))
+            .Select(spell => (uint) spell.m_templateID)
+            .ToList() ?? [];
+        foreach (var spellId in spells) {
+            if (SpellTeacher.TryTeach(SessionActor.ActorRef, wizard, spellId) == SpellTeachResult.Failed) {
+                continue;
+            }
+
+            for (var copy = 0; copy < STARTER_DECK_SPELL_COPIES; copy++) {
+                var added = wizard.AddSpellToDeck(spellId, deck.m_globalID);
+                SendToSocket(new WIZARD_12_PROTOCOL.MSG_ADDSPELLTODECK {
+                    SpellID = (int) spellId,
+                    DeckID = deck.m_globalID,
+                    Success = (byte) (added ? 1 : 0),
+                });
+                if (!added) {
+                    break;
+                }
+            }
+        }
     }
 
     private void EquipStarterWandAndDeck(Wizard wizard) {
