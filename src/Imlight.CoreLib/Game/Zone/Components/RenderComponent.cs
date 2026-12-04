@@ -29,13 +29,13 @@
  * Supports dynamic object rendering based on player proximity.
  * MSG_NEWOBJECT creates an object in the client's world and MSG_REMOVEOBJECT removes it. An object that
  * comes back into range is sent again with MSG_NEWOBJECT, as live servers do: this client ignores
- * MSG_ADDOBJECT.
+ * MSG_ADDOBJECT. Objects a player can interact with are sent even when they draw nothing of their own.
  * 
  * TODO:
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/01/2026
  */
 
 using System.Collections.Generic;
@@ -50,9 +50,12 @@ using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
 using Imlight.CoreLib.Game.Requirements;
 using Imlight.CoreLib.Game.Requirements.Contexts;
+using Imlight.CoreLib.Game.States;
 using Imlight.CoreLib.Game.Zone.Core;
 using Imlight.CoreLib.Shared.Networking;
 using Imlight.CoreLib.Shared.Packets;
+using Imlight.CoreLib.Shared.Resources;
+using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
 namespace Imlight.CoreLib.Game.Zone.Components;
@@ -72,16 +75,36 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
     // Keyed by the player's actor: CoreObject is a record, so its hash follows its location and a move replaces it.
     private readonly HashSet<IActorRef> _playersInRange = [];
     private readonly Dictionary<Wizard, IActorRef> _playersWithRequirementsMet = [];
+    private static HashSet<string> s_objectsShownByQuests;
+
     private readonly Dictionary<IActorRef, Wizard> _playerIgnoreBecauseDynamod = [];
+    // A state only one player sees the object in (a dynamod's "Idle_Open"): the object is rebuilt in it for them.
+    private readonly Dictionary<IActorRef, string> _playerStates = [];
+    // A state another component keeps for a player (a sigil's glow), sent after the object each time it is built.
+    private readonly Dictionary<IActorRef, string> _playerFollowStates = [];
     private float _renderDistance;
     private bool _doesDistanceCheck = false;
 
     public static bool ShouldAttachToEntity(CoreTemplate template)
         => template is GameObjectTemplate gameObjectTemplate
-        && gameObjectTemplate.m_behaviors.Any(x => x is RenderBehaviorTemplate)
+        && (gameObjectTemplate.m_behaviors.Any(x => x is RenderBehaviorTemplate) || IsUnrenderedInteractable(gameObjectTemplate))
         || template is CombatSigilTemplate; // bug fix: combat sigil templtaes don't have any behaviors
 
+    // An object a player interacts with but that draws nothing of its own (a fountain's state object, standing on the
+    // fountain the zone draws) is still sent: the client offers no interaction with an object it does not hold. House
+    // doors and pet game rooms are sent by their own components.
+    private static bool IsUnrenderedInteractable(GameObjectTemplate template)
+        => template.m_behaviors.Any(x => x is InteractableBehaviorTemplate)
+        && !template.m_behaviors.Any(x => x is TeleportProximityBehaviorTemplate or PetGameBehaviorTemplate);
+
+    private RitualObjectComponent _ritual;
+    private QuestGateDoorComponent _gateDoor;
+
     public override void OnStart() {
+        // The entity's components are attached by now; these two are asked about on every player's join.
+        _ritual = Entity.GetComponentOfType<RitualObjectComponent>();
+        _gateDoor = Entity.GetComponentOfType<QuestGateDoorComponent>();
+
         // A combat minion never distance-culls; it lives only for the duel. A summoned pet
         // follows its owner, so the spawn location it would be culled by goes stale.
         _doesDistanceCheck = !Entity.IsCombatOnlyMinion
@@ -147,6 +170,19 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
             }
         }
 
+        if (IsHiddenUntilQuestShowsIt(relevantDynaMods)) {
+            _playerIgnoreBecauseDynamod[suspect] = wizard;
+
+            return;
+        }
+
+        // A single-use ritual object the player has used is never sent to them.
+        if (wizard is not null && _ritual?.IsGoneFor(wizard) == true) {
+            _playerIgnoreBecauseDynamod[suspect] = wizard;
+
+            return;
+        }
+
         // Determine if this player meets the requirements to see the object.
         var requirementsMet = true;
         if (Entity.Info is not null && Entity.Info.m_spawnRequirements is not null) {
@@ -165,11 +201,18 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
             // the client will ignore subsequent MSG_ADDOBJECT messages.
             // See: "You cannot send MSG_ADDOBJECT in regards to an object if
             // the client has not been told about it with MSG_NEWOBJECT."
-            CreateObjectForPlayer(suspect);
-
-            // A dynamod state such as "IdleOpen" is only ever sent as a state change, so a player
-            // arriving in the zone has to be told again or the object reverts to its default.
+            // A quest gate door (an arena door) is built already open for a player its quest lets through.
+            var gateDoor = _gateDoor;
+            // A dynamod state such as "Idle_Open" is built in the same way: sent as a change after the object,
+            // it could arrive before the zone's own state and the client would animate back to that one.
             if (persistedState is not null) {
+                _playerStates[suspect] = persistedState;
+            }
+
+            var initialState = gateDoor?.ArrivesOpenFor(player, suspect, wizard) == true ? QuestGateDoorComponent.OPEN_STATE : persistedState;
+            CreateObjectForPlayer(suspect, initialState);
+
+            if (persistedState is not null && initialState != persistedState) {
                 Entity.ChangeStateExclusiveSender(persistedState, suspect);
             }
 
@@ -204,6 +247,8 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
 
         // Remove the player from the list of players in range.
         _playersInRange.Remove(suspect);
+        _playerStates.Remove(suspect);
+        _playerFollowStates.Remove(suspect);
 
         if (_playerIgnoreBecauseDynamod.Remove(suspect)) {
             return;
@@ -226,7 +271,7 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         if (IsInRadius(playerObj, _renderDistance) && !_playersInRange.Contains(playerActor)) {
             // Respawn the object if the player is in range and we've determined they meet the requirements.
             if (playerWizard is not null && _playersWithRequirementsMet.ContainsKey(playerWizard)) {
-                CreateObjectForPlayer(playerActor);
+                CreateObjectForPlayer(playerActor, _playerStates.GetValueOrDefault(playerActor));
             }
 
             _playersInRange.Add(playerActor);
@@ -261,6 +306,7 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
             // Any other state names an object state such as "IdleOpen". Only the client can act
             // on it, and it never affects whether the object is spawned.
             if (!isDespawn && !isSpawn) {
+                _playerStates[player] = msg.StateName;
                 Entity.ChangeStateExclusiveSender(msg.StateName, player);
 
                 return;
@@ -306,7 +352,7 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
                     _playersWithRequirementsMet[wizard] = player;
                 }
 
-                CreateObjectForPlayer(player);
+                CreateObjectForPlayer(player, _playerStates.GetValueOrDefault(player));
             }
         }
     }
@@ -316,16 +362,109 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         && _playersWithRequirementsMet.ContainsValue(player)
         && !_playerIgnoreBecauseDynamod.ContainsKey(player);
 
+    private bool IsHiddenUntilQuestShowsIt(List<Dynamod> playerDynaMods) {
+        if (Entity.Info is not { m_bUndetectable: true } info) {
+            return false;
+        }
+
+        string zoneTag = info.m_zoneTag;
+
+        return !string.IsNullOrEmpty(zoneTag)
+            && ObjectsShownByQuests().Contains(zoneTag)
+            && !playerDynaMods.Any(mod => SPAWN_STATE_NAME.Equals(mod.ModState, System.StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static HashSet<string> ObjectsShownByQuests() {
+        if (s_objectsShownByQuests is not null) {
+            return s_objectsShownByQuests;
+        }
+
+        var shownTags = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (var quest in QuestTemplateCollection.GetAllQuests()) {
+            if (quest is null) {
+                continue;
+            }
+
+            AddShownTags(quest.m_startResults, shownTags);
+            AddShownTags(quest.m_endResults, shownTags);
+
+            foreach (var goal in quest.m_goals ?? []) {
+                if (goal is null) {
+                    continue;
+                }
+
+                AddShownTags(goal.m_activateResults, shownTags);
+                AddShownTags(goal.m_completeResults, shownTags);
+            }
+        }
+
+        // An empty set means the quests are not loaded yet: do not cache it.
+        if (shownTags.Count > 0) {
+            s_objectsShownByQuests = shownTags;
+        }
+
+        return shownTags;
+    }
+
+    /// <summary>
+    /// Adds the client tag of each dynamod in the results that shows its object.
+    /// </summary>
+    private static void AddShownTags(ResultList results, HashSet<string> shownTags) {
+        if (results?.m_results is null) {
+            return;
+        }
+
+        foreach (var result in results.m_results) {
+            if (result is not ResAddDynaMod mod) {
+                continue;
+            }
+
+            string tag = mod.m_dynaModClientTag;
+            if (string.IsNullOrEmpty(tag)) {
+                continue;
+            }
+
+            if (mod.m_bShowsObject || SPAWN_STATE_NAME.Equals(mod.m_dynaModState, System.StringComparison.OrdinalIgnoreCase)) {
+                shownTags.Add(tag);
+            }
+        }
+    }
+
     private static bool IsDespawnState(string stateName) {
         // A dynamod with no state hides its object for the player, as "Off" does (client triggers use both).
         return string.IsNullOrEmpty(stateName)
             || stateName.Equals(DESPAWN_STATE_NAME, System.StringComparison.OrdinalIgnoreCase);
     }
 
-    private void CreateObjectForPlayer(IActorRef player) {
-        // Serialize the client object.
+    private void CreateObjectForPlayer(IActorRef player, string initialState = null) {
+        // Serialize the client object. An initial state is built into the object (its ObjectStateBehavior's
+        // state list) for this player only, so the client starts it there instead of transitioning to it.
+        // A state the zone changed the object to since it loaded (a gauntlet portcullis a cleared room opened) is
+        // built in as well: sent as a change, it would run the state's transition, such as the gate rising again
+        // with its sound for a player returning to the room.
+        if (initialState is null
+            && Entity.Zone.ScriptState.GetObjectStateIfChanged(Entity.Info?.m_zoneTag) is { } changedState
+            && !IsDespawnState(changedState)) {
+            initialState = changedState;
+        }
+
         var clientObj = Entity.GetClientObject();
-        if (!_serializer.Serialize(clientObj, _propertyFlags, out var serializedData)) {
+        ObjectStateBehavior stateBehavior = null;
+        List<uint> savedStates = null;
+        if (initialState is not null && CoreObjectFactory.FindBehaviorInstance(clientObj, out stateBehavior)) {
+            // Built in where the state ends: a state that moves on by itself (a portal's closing) would
+            // start the object at the beginning of its closing, not closed.
+            initialState = StateFactory.SettledState(initialState, StateSetName(stateBehavior));
+            savedStates = stateBehavior.m_stateList;
+            stateBehavior.m_stateList = [StringHash.Compute(initialState)];
+        }
+
+        var serialized = _serializer.Serialize(clientObj, _propertyFlags, out var serializedData);
+        if (stateBehavior is not null) {
+            stateBehavior.m_stateList = savedStates;
+        }
+
+        if (!serialized) {
             Logger.Error("Failed to serialize object data.");
 
             return;
@@ -337,12 +476,67 @@ internal sealed class RenderComponent(ZoneEntity entity) : ZoneEntityComponent(e
         };
         player.Tell(newObjectMsg);
 
-        if (CreateCurrentStateMessage() is { } stateMsg) {
+        // The zone's state for the object follows, unless the object was built in its own state for this player.
+        // An object with no state behavior to build it in is sent that state instead.
+        if (stateBehavior is null && initialState is not null) {
+            Entity.ChangeStateExclusiveSender(initialState, player);
+        }
+        else if (stateBehavior is null && CreateCurrentStateMessage() is { } stateMsg) {
             player.Tell(stateMsg);
+        }
+
+        // Last, so neither the build nor the zone's state above replaces it.
+        if (_playerFollowStates.TryGetValue(player, out var followState)) {
+            Entity.ChangeStateExclusiveSender(followState, player);
         }
 
         // A path creature's move state rides on the object: a fresh object is idle on the client.
         Entity.GetComponentOfType<PathMovementComponent>()?.SendMovementTo(player);
+    }
+
+    /// <summary>
+    /// Takes the object out of one player's world and keeps it out while they stay in the zone, as a hiding dynamod
+    /// does (a single-use ritual object, once used).
+    /// </summary>
+    internal void HideForPlayer(IActorRef player, Wizard wizard) {
+        if (_playerIgnoreBecauseDynamod.ContainsKey(player)) {
+            return;
+        }
+
+        DespawnObjectForPlayer(player);
+        _playersInRange.Remove(player);
+        _playerIgnoreBecauseDynamod[player] = wizard;
+    }
+
+    /// <summary>
+    /// Keeps a state of the object for one player, such as a sigil's glow: it is sent now when the player
+    /// holds the object, and after the object every time it is built for them again (back in range).
+    /// </summary>
+    /// <param name="player">The player's session.</param>
+    /// <param name="state">The state, or null to stop keeping one (the current state is left as it is).</param>
+    internal void SetPlayerFollowState(IActorRef player, string state) {
+        if (state is null) {
+            _playerFollowStates.Remove(player);
+
+            return;
+        }
+
+        _playerFollowStates[player] = state;
+        if (HoldsObject(player)) {
+            Entity.ChangeStateExclusiveSender(state, player);
+        }
+    }
+
+    private string StateSetName(ObjectStateBehavior behavior) {
+        string setOverride = behavior.m_stateSetOverride;
+        if (!string.IsNullOrEmpty(setOverride)) {
+            return setOverride;
+        }
+
+        string setName = (Entity.Template as GameObjectTemplate)?.m_behaviors?
+            .OfType<ObjectStateBehaviorTemplate>().FirstOrDefault()?.m_stateSetName;
+
+        return string.IsNullOrEmpty(setName) ? null : setName;
     }
 
     private void CreateObjectForAllPlayers() {

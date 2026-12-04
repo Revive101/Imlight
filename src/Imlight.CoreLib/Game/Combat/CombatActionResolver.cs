@@ -385,6 +385,16 @@ internal static class CombatActionResolver {
             && spellTemplate.m_effects.Any(x => x.m_effectTarget == kEffectTarget.kSelf)) {
             combatAction.m_targetSubcircleList.Remove(casterIndex);
         }
+
+        // A global effect (a bubble) aims at nobody, yet its cast lists the caster; beside real targets that shows the
+        // spell hitting the caster too: Infestation (damage, then a global outgoing-damage bubble) struck its own
+        // spider. A spell whose other effects reach the caster's side keeps it.
+        var reachesOwnSide = spellTemplate.m_effects.Any(x => x.m_effectTarget is kEffectTarget.kFriendlyTeam
+            or kEffectTarget.kFriendlyTeamAllAtOnce or kEffectTarget.kFriendlySingle or kEffectTarget.kFriendlySingleNotMe);
+        if (combatAction.m_targetSubcircleList.Count > 1 && !reachesOwnSide
+            && spellTemplate.m_effects.Any(x => x.m_effectTarget == kEffectTarget.kGlobal)) {
+            combatAction.m_targetSubcircleList.Remove(casterIndex);
+        }
     }
 
     private static void InformDuelParticipantsOfEffect(CombatDuelSubCircle caster, CombatDuelSubCircle[] targets, SpellEffect effect) {

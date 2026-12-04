@@ -29,13 +29,14 @@
  * NOTE:
  * The window draws at most 4 slots, and the gold always takes the second one. Only items and treasure
  * cards besides gold are drawn, so other granted loot is left out of the window's list. The gold shown
- * is what fit into the pouch.
+ * is what fit into the pouch. A chest awards at most as many things as the window has slots, gold
+ * counting as one: extra items rolled are not awarded.
  *
  * TODO:
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/29/2026
  */
 
 using System;
@@ -68,6 +69,7 @@ internal static class ChestRewardGranter {
         var wizard = character.Wizard;
         var rolled = ChestLootRoller.Roll(lootTables, playerActor, character.WizardGameObject, wizard);
         FitGoldToPouch(rolled, wizard);
+        CapToWindow(rolled, chestTemplateId);
 
         var granted = LootGranter.Grant(playerActor, wizard, rolled);
         var lootList = DropTableConverter.ToLootInfoList(granted);
@@ -90,6 +92,22 @@ internal static class ChestRewardGranter {
         var finalPhase = MinigameRewardTiers.FinalPhaseForSlots(Math.Min(slots, WINDOW_SLOTS));
 
         return new MinigameRewardResult(lootList, finalPhase, slots > 0);
+    }
+
+    // A chest awards no more than its rewards window holds (the client cannot take more entries than slots),
+    // gold taking one of them: the first items rolled are kept.
+    private static void CapToWindow(DropTableResult rolled, ulong chestTemplateId) {
+        var maxItems = WINDOW_SLOTS - (rolled.GoldAmount > 0 ? 1 : 0);
+        if (rolled.Items.Count <= maxItems) {
+            return;
+        }
+
+        if (s_warnedChestTemplateIds.TryAdd(chestTemplateId, 0)) {
+            Logger.Debug("Chest {Template} rolled {Items} items, only the first {MaxItems} are awarded",
+                Logger.Args(chestTemplateId, rolled.Items.Count, maxItems));
+        }
+
+        rolled.Items = rolled.Items.Take(maxItems).ToList();
     }
 
     private static void FitGoldToPouch(DropTableResult rolled, Wizard wizard) {

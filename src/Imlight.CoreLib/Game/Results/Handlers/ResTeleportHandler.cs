@@ -52,7 +52,8 @@ internal sealed class ResTeleportHandler : BaseResultHandler<ResTeleport> {
             DestinationZone = destinationZone,
             DestinationLocation = destinationLocation,
             SendToClient = true,
-            OwnerCharId = playerObj.m_characterId
+            OwnerCharId = playerObj.m_characterId,
+            FromTrigger = true,
         };
 
         context.GetPlayerRef().Tell(msg);

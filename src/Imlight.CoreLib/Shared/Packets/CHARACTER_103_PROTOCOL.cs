@@ -33,6 +33,7 @@ namespace Imlight.CoreLib.Shared.Packets;
 public enum BadgeEventKind : byte {
     Award,
     Recheck,
+    Count,
 }
 
 public class CHARACTER_103_PROTOCOL : IServerProtocol {
@@ -434,7 +435,8 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
     }
 
     /// <summary>
-    /// Sent to the BadgeService: award one badge, or recheck the auto-add badges against the character's state.
+    /// Sent to the BadgeService: award one badge, recheck the requirement badges against the character's state, or count
+    /// one event toward the badges keyed to its adjective (a pet lent: "LendPet").
     /// </summary>
     public sealed class MSG_BADGEEVENT : IServerMessage {
 
@@ -447,6 +449,11 @@ public class CHARACTER_103_PROTOCOL : IServerProtocol {
         /// The badge to award; only used by <see cref="BadgeEventKind.Award"/>.
         /// </summary>
         public uint BadgeId;
+
+        /// <summary>
+        /// The event's adjective; only used by <see cref="BadgeEventKind.Count"/>.
+        /// </summary>
+        public string Adjective;
 
     }
 

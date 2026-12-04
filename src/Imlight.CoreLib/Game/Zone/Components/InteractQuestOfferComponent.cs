@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/03/2026
  */
 
 using System;
@@ -102,6 +102,8 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
         return QuestTemplateCollection
             .GetAllQuests()
             .Where(x => x?.m_dialogList is ActorDialogList)
+            // A dungeon's quest has no giver: its Prep lines are its bosses' words on entering, for the review.
+            .Where(x => !DungeonQuestIndex.IsDungeonQuest(x.m_questName))
             .Any(quest => {
                 var dialogList = quest.m_dialogList as ActorDialogList;
                 var prepDialogEntry = dialogList.m_dialogs.FirstOrDefault(de => de.m_dialogTag == "Prep");
@@ -144,7 +146,8 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
             .ToList();
 
         foreach (var questTemplate in questTemplates) {
-            if (questTemplate.m_dialogList is not ActorDialogList dialogList) {
+            if (questTemplate.m_dialogList is not ActorDialogList dialogList
+                || DungeonQuestIndex.IsDungeonQuest(questTemplate.m_questName)) {
                 continue;
             }
 
@@ -155,7 +158,10 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
             }
         }
 
-        _givesQuests.Sort((a, b) => string.Compare(a.m_questTitle, b.m_questTitle, StringComparison.Ordinal));
+        // Mainline quests first: talking to an NPC with several quests to give opens the main story's one.
+        _givesQuests.Sort((a, b) => a.m_mainline != b.m_mainline
+            ? b.m_mainline.CompareTo(a.m_mainline)
+            : string.Compare(a.m_questTitle, b.m_questTitle, StringComparison.Ordinal));
     }
 
     public override void OnPlayerJoin(CoreObject playerObj, IActorRef playerActor, Wizard playerWizard) {
@@ -189,9 +195,17 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
     }
 
     public void OnServiceInteraction(IActorRef playerActor, Wizard playerCharacter, CoreObject playerObject, uint serviceOptionIndex) {
-        var state = GetOrUpdatePlayerState(playerCharacter);
+        // Fresh: right after a hand-in the cached answer predates the quest that unlocked this one.
+        var state = GetOrUpdatePlayerState(playerCharacter, forceUpdate: true);
         if (state.HasAvailableQuest && state.AvailableQuest != null) {
             HandleQuestOffer(playerActor, state.AvailableQuest, playerCharacter);
+        }
+    }
+
+    /// <summary>Drops the wizard's cached offer, so the next options are built from the quests as they are now.</summary>
+    public void Forget(Wizard wizard) {
+        if (wizard is not null) {
+            _cachedPlayerStates.Remove(wizard.CharId);
         }
     }
 
@@ -283,17 +297,48 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
         playerActor.Tell(dialogMsg);
     }
 
+    // The goals the offer shows: the quest's first goals, a hidden one (never in the quest log, completing by itself)
+    // standing in for the goals it leads to, so the offer shows what the quest log will.
+    private static List<GoalTemplate> OfferedGoals(QuestTemplate quest) {
+        var byName = quest.m_goals.Where(g => g is not null).GroupBy(g => (string) g.m_goalName)
+            .ToDictionary(g => g.Key, g => g.First());
+        var shown = new List<GoalTemplate>();
+        var seen = new HashSet<string>();
+        var batch = quest.m_startGoals?.Select(n => (string) n).ToList() ?? [];
+        while (batch.Count > 0) {
+            var hidden = new List<string>();
+            foreach (var name in batch.Where(seen.Add)) {
+                if (!byName.TryGetValue(name, out var goal)) {
+                    continue;
+                }
+
+                if (goal.m_hideGoal && goal.m_autoComplete) {
+                    hidden.Add(name);
+                }
+                else {
+                    shown.Add(goal);
+                }
+            }
+
+            batch = quest.m_goalLogic?
+                .Where(step => step?.m_goalsAND is { Count: > 0 } needs && needs.All(n => hidden.Contains((string) n)))
+                .SelectMany(step => step.m_goalsToAdd ?? [])
+                .Select(n => (string) n)
+                .ToList() ?? [];
+        }
+
+        return shown;
+    }
+
     private void SendQuestOfferDialog(IActorRef playerActor, QuestTemplate quest, Wizard playerCharacter) {
-        var startingGoals = quest.m_goals
-            .Where(g => quest.m_startGoals.Contains(g.m_goalName))
-            .ToList();
+        var startingGoals = OfferedGoals(quest);
 
         var startingGoalCompilation = new GoalCompilation {
             m_goals = [.. startingGoals.Select(goal => new GoalEntryFull {
                 m_personaName = "",
                 m_goalType = (int) goal.m_goalType,
                 m_goalCount = 0,
-                m_goalTotal = goal.m_tallyCounter?.m_count ?? 0,
+                m_goalTotal = GoalTotals.Of(goal),
                 m_useTally = goal.m_tallyCounter is not null,
                 m_tallyText = goal.m_tallyCounter?.m_descriptor ?? string.Empty,
                 m_tallyText2 = goal.m_tallyCounter?.m_descriptor2 ?? string.Empty,
@@ -302,7 +347,7 @@ internal sealed class InteractQuestOfferComponent(ZoneEntity entity)
                 m_goalDestinationZone = goal.m_destinationZone,
                 m_goalImage1 = goal.m_displayImage1,
                 m_goalImage2 = goal.m_displayImage2,
-                m_goalNameID = goal.m_goalNameID,
+                m_goalNameID = GoalNameIds.Of(goal),
                 m_goalMadlibs = QuestMadlibs.GetAppropriateMadlibBlockForGoal(goal, null)
             })]
         };

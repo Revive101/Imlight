@@ -76,6 +76,7 @@ internal sealed class InteractMinigameSigilComponent(ZoneEntity entity)
             && gameObject.m_behaviors?.Any(behavior => behavior is CountdownBehaviorTemplate) == true;
 
     public override void OnPlayerLeave(IActorRef playerActor, ulong id) {
+        base.OnPlayerLeave(playerActor, id);
         var seat = Array.FindIndex(Seats, seated => seated?.Session.Equals(playerActor) == true);
         if (seat < 0) {
             return;

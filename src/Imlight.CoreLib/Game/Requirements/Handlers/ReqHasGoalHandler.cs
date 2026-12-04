@@ -52,7 +52,9 @@ internal sealed class ReqHasGoalHandler : BaseRequirementHandler<ReqHasGoal> {
         }
 
         return Requirement.m_requiredStatus switch {
-            GoalStatusRequirement.DontCare => true,
+            // Every goal is in a quest's progress from the start (-1 until it is given), so "don't care" still
+            // needs the player to have reached the goal; whether it is finished does not matter.
+            GoalStatusRequirement.DontCare => goal.DoesPlayerHaveGoal(),
             GoalStatusRequirement.Complete => goal.IsGoalCompleted(),
             GoalStatusRequirement.Incomplete => goal.DoesPlayerHaveGoal() && !goal.IsGoalCompleted(),
             _ => false

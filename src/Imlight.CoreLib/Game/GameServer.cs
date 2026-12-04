@@ -234,6 +234,10 @@ public class GameServer : Server {
         _gameWorldRef.Forward(message);
     }
 
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES))]
+    private void ReceiveReleaseDungeonZones(ZONE_102_PROTOCOL.MSG_RELEASEDUNGEONZONES message)
+        => _gameWorldRef.Forward(message);
+
     [MessageHandler(typeof(PROCESS_107_PROTOCOL.MSG_NEW_MINIGAME_PROCESS))]
     private void ReceiveNewProcess(PROCESS_107_PROTOCOL.MSG_NEW_MINIGAME_PROCESS message) 
         => _processSupervisorRef.Forward(message);

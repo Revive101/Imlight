@@ -32,15 +32,16 @@
  * A score settles once per round: the client opens a round, then reports one score.
  * A kiosk round grants its rewards before the window reply is sent.
  * A silver chest round (a chest game context is set) is won by reporting at least the success score of the
- * chest's minigame result, pays out of the chest loot, and ends the process right after the reply, because
- * the chest game scripts never end themselves.
+ * chest's minigame result, pays out of the chest loot, and ends CHEST_REWARDS_SECONDS after the reply: the chest
+ * client script never ends itself after its report, the rewards window's Continue sends nothing, and the return to
+ * the world closes the rewards window, so the process must not end with the reply.
  * A chest that refuses the game (another player holds it) makes the round pay nothing.
  * 
  * TODO:
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -65,6 +66,15 @@ internal sealed class MinigameProcess : Process {
 
     private const uint QUERY_WIZARD_TIMEOUT_IN_MS = 5000;
     private const long LOGGED_SCORE_CAP_MULTIPLIER = 100;
+    // How long a chest game lasts after its rewards, so the rewards window shows: the return to the world's zone change
+    // closes it. The client gives no signal to end on: its chest scripts never end themselves after the report, and
+    // the window's Continue only hides the window (nothing but keepalives arrives, with the client script running or
+    // not). The client ending its script sooner still ends the game.
+    private const int CHEST_REWARDS_SECONDS = 7;
+    private const string CHEST_END_TIMER = "chest-end";
+
+    /// <summary>The timer that ends a chest game once its rewards window has had time to show.</summary>
+    private sealed record EndChestGame(IActorRef Player);
 
     private bool IsMinigameActive { get; set; }
     private bool _roundOpen;
@@ -112,6 +122,10 @@ internal sealed class MinigameProcess : Process {
     [MessageHandler(typeof(IMessage))]
     internal void ReceiveElse(IMessage message) {
         HadActivity = true;
+
+        if (_chestSettled) {
+            Logger.Debug("{Process} received {Message} after its chest rewards", Logger.Args(ProcessName, message.GetType().Name));
+        }
 
         if (!MinigameProtocol.IsKnownService(message.ServiceId)) {
             return;
@@ -202,9 +216,13 @@ internal sealed class MinigameProcess : Process {
             _chestGame.ChestRef?.Tell(new ZONE_102_PROTOCOL.MSG_CHEST_GAME_RESULT { CharId = _chestGame.CharId, Won = won }, Self);
         }
 
-        // The chest game scripts never end themselves after a report, so the session ends here.
-        KillProcess();
+        // The game ends once the rewards window has had time to show (the client ending its script sooner ends it).
+        Timers.StartSingleTimer(CHEST_END_TIMER, new EndChestGame(Sender), TimeSpan.FromSeconds(CHEST_REWARDS_SECONDS));
     }
+
+    [MessageHandler(typeof(EndChestGame))]
+    private void ReceiveEndChestGame(EndChestGame message)
+        => KillProcess(message.Player);
 
     private void SettleKioskRound(int score, CHARACTER_103_PROTOCOL.MSG_CHARACTER character, ScoreTrackingList leaderboard) {
         if (ExceedsScoreCap(score, character.Wizard)) {

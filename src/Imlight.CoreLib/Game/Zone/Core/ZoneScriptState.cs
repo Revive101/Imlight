@@ -136,6 +136,15 @@ public sealed class ZoneScriptState {
         }
     }
 
+    /// <summary>
+    /// Starts the trigger's fire count over: an activate event re-arms a trigger that has used its fires.
+    /// </summary>
+    public void ResetTriggerFires(string triggerName) {
+        if (!string.IsNullOrEmpty(triggerName)) {
+            _triggerFires.TryRemove(triggerName, out _);
+        }
+    }
+
     public int GetCounter(string name)
         => !string.IsNullOrEmpty(name) && _counters.TryGetValue(name, out var value) ? value : 0;
 

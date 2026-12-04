@@ -42,6 +42,7 @@ using Akka.Actor;
 using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Badges;
 using Imlight.CoreLib.Game.Pet.Progression;
 using Imlight.CoreLib.Shared.Behaviors;
 using Imlight.CoreLib.Shared.Character;
@@ -255,6 +256,7 @@ internal class PetService(SessionActor sessionActor) : MessageService(sessionAct
         // Remove the egg from morphing slots and notify client.
         wizard.PetOwnerBehavior.HatchEgg(egg);
         TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Recheck });
+        TellOtherServices(new CHARACTER_103_PROTOCOL.MSG_BADGEEVENT { Kind = BadgeEventKind.Count, Adjective = BadgeCatalog.PETS_HATCHED });
 
         WizardCollection.UpdateCharacterPetOwnerBehavior(wizard);
 

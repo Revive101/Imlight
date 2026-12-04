@@ -118,7 +118,7 @@ internal class ShopService(SessionActor sessionActor) : MessageService(sessionAc
         var template = (WizItemTemplate) CoreObjectFactory.GetCoreTemplate(itemTemplateID);
         var isPet = PetFactory.IsPetTemplate(itemTemplateID);
 
-        if (BadgeGate.Blocks(template?.m_purchaseRequirements, itemTemplateID, SessionActor.ActorRef, GetActiveGameObject(), playerWizard, SessionActor.GetZoneActor())) {
+        if (BadgeGate.Blocks(template?.m_purchaseRequirements, SessionActor.ActorRef, GetActiveGameObject(), playerWizard, SessionActor.GetZoneActor())) {
             Logger.Warning("{Wizard} tried to buy item {TemplateId} without the badge it requires.",
                 Logger.Args(playerWizard.PlayerNameBehavior.GetWizardName(), itemTemplateID));
             SendShopDenyMessage();

@@ -124,7 +124,7 @@ internal sealed class InteractTreasureVendorComponent(ZoneEntity entity) : ZoneE
             return entry.Price;
         }
 
-        var templateId = SpellFactory.GetTemplateIdByHash(StringHash.Compute(spellName));
+        var templateId = SpellFactory.GetTemplateIdByName(spellName);
         return templateId != 0 && CoreObjectFactory.GetCoreTemplate(templateId) is SpellTemplate spellTemplate
             ? spellTemplate.m_baseCost
             : 0;
