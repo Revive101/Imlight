@@ -33,7 +33,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/22/2026
+ * Last Updated: 12/08/2026
  */
 
 using Imcodec.ObjectProperty.TypeCache;
@@ -66,7 +66,7 @@ internal static class CombatRequirement {
 
     public static bool HasEffectType(CombatDuelSubCircle participant, ReqHangingEffectType requirement) {
         var effectType = requirement.m_effectType;
-        if (effectType is kSpellEffects.kAfterlife or kSpellEffects.kShadowPact) {
+        if (effectType is kSpellEffects.kShadowPact) {
             return false;
         }
 

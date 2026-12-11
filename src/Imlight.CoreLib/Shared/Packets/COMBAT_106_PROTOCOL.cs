@@ -250,19 +250,37 @@ public sealed class COMBAT_106_PROTOCOL : IServerProtocol {
 
     }
 
-    internal sealed class MSG_CHEATTOGGLENOFIZZLE : IServerMessage {
+    /// <summary>
+    /// Toggles one of the player's combat cheat settings (a CombatCheatFlags bit) for their duels.
+    /// </summary>
+    internal sealed class MSG_CHEATTOGGLESETTING : IServerMessage {
 
         public byte MessageOrder => 24;
         public byte ServiceID => 106;
 
+        public uint Flag;
+
     }
 
-    internal sealed class MSG_CHEATNOFIZZLE : IServerMessage {
+    /// <summary>
+    /// Asks a player's session for its combat cheat settings; answered with MSG_CHEATSETTINGS.
+    /// </summary>
+    internal sealed class MSG_QUERYCHEATSETTINGS : IServerMessage {
+
+        public byte MessageOrder => 31;
+        public byte ServiceID => 106;
+
+    }
+
+    /// <summary>
+    /// Sets a participant's combat cheat settings (CombatCheatFlags) in its duel.
+    /// </summary>
+    internal sealed class MSG_CHEATSETTINGS : IServerMessage {
 
         public byte MessageOrder => 25;
         public byte ServiceID => 106;
 
-        public bool Enabled;
+        public uint Flags;
         public IActorRef Actor;
 
     }

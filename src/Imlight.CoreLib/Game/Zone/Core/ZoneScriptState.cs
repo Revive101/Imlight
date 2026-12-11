@@ -152,6 +152,13 @@ public sealed class ZoneScriptState {
         => _variables.TryGetValue(VariableKey(questName, varName), out var value) && value;
 
     /// <summary>
+    /// True when a puzzle variable of this name is on for any of the zone's quests (a page placed in a journal
+    /// sets it for both the encounter and its challenge).
+    /// </summary>
+    public bool IsVariableSetForAnyQuest(string varName)
+        => _variables.Any(x => x.Value && x.Key.EndsWith("|" + varName, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Records a dungeon quest step of this instance and returns whether it is the first time the instance saw it.
     /// </summary>
     public bool TryClaimQuestStep(InstanceQuestClaimKind kind, string questName, string goalName)

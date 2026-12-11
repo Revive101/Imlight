@@ -21,9 +21,10 @@
  *
  * PURPOSE:
  * Runs what happens to a participant when its action comes up, before the
- * action resolves: deferred damage counts down and lands, auto-pass turns the
- * action into a pass, confusion may turn the spell on the other side, and the
- * confusion and clue rounds count down.
+ * action resolves: deferred damage counts down and lands, its aura and polymorph
+ * count down (and end), auto-pass turns the action into a pass, confusion may turn
+ * the spell on the other side, a shadow self may intercept the attack, and the confusion
+ * and clue rounds count down.
  *
  * USAGE EXAMPLE:
  * cinematicTime += CombatTurnStart.Apply(action);
@@ -37,7 +38,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -69,6 +70,14 @@ internal static class CombatTurnStart {
             return cinematicTime;
         }
 
+        CombatAuras.TickTurn(caster);
+        CombatPolymorph.TickTurn(caster);
+
+        // A Shadow Pact demands its tribute at each of the caster's turns after its cast.
+        if (caster.Pact is not null && caster.Pact.CastRound != caster._duelActor.Duel.m_roundNum) {
+            cinematicTime += CombatShadow.PayPact(caster);
+        }
+
         if (caster.CombatParticipant.m_autoPass) {
             action.Spell = null;
 
@@ -76,6 +85,7 @@ internal static class CombatTurnStart {
         }
 
         ApplyConfusion(action);
+        CombatShadow.Intercept(action);
         TickClue(caster);
 
         return cinematicTime;
@@ -95,8 +105,7 @@ internal static class CombatTurnStart {
             }
 
             caster._hangingEffects.Remove(effect);
-            cinematicTime += SpellCinematics.GetOverTimeTickTime()
-                           + CombatHangingEffects.ApplyOverTimeTick(caster, effect, effect.m_effectParam);
+            cinematicTime += CombatHangingEffects.ApplyOverTimeTick(caster, effect, effect.m_effectParam);
         }
 
         return cinematicTime;

@@ -16,8 +16,11 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+using System;
 using Akka.Actor;
+using Imlight.CoreLib.Game.Combat;
 using Imlight.CoreLib.Shared.Packets;
+using Imlight.CoreLib.WizardData.Collections;
 using Imlight.CoreLib.WizardData.Models.Player;
 
 namespace Imlight.CoreLib.Game.Commands.Protocols;
@@ -38,7 +41,58 @@ internal class CommandCheatProtocol : CommandProtocol {
 
     [Command("nofizzle")]
     [AuthRequired(AuthLevel.QualityAssurance)]
-    private void ToggleNoFizzleCommand() 
-        => Context.SessionActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATTOGGLENOFIZZLE());
+    private void ToggleNoFizzleCommand()
+        => ToggleSetting(CombatCheatFlags.NoFizzle);
+
+    [Command("alwaysfizzle")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void ToggleAlwaysFizzleCommand()
+        => ToggleSetting(CombatCheatFlags.AlwaysFizzle);
+
+    [Command("godmode")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void ToggleGodModeCommand()
+        => ToggleSetting(CombatCheatFlags.Invincible);
+
+    [Command("alwayscrit")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void ToggleAlwaysCritCommand()
+        => ToggleSetting(CombatCheatFlags.AlwaysCrit);
+
+    [Command("blockcrit")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void ToggleBlockCritCommand()
+        => ToggleSetting(CombatCheatFlags.BlockCrit);
+
+    [Command("maxstun")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void ToggleMaxStunCommand()
+        => ToggleSetting(CombatCheatFlags.MaxStun);
+
+    [Command("pipconvert")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void TogglePipConvertCommand()
+        => ToggleSetting(CombatCheatFlags.PipConvert);
+
+    [Command("shadow")]
+    [AuthRequired(AuthLevel.QualityAssurance)]
+    private void UnlockShadowCommand() {
+        // As the game's own grant of shadow magic does, on the session's own character (a copy would be saved over).
+        var response = Context.SessionActor
+            .Ask<CHARACTER_103_PROTOCOL.MSG_CHARACTER>(new CHARACTER_103_PROTOCOL.MSG_QUERYACTIVEWIZARD(), TimeSpan.FromSeconds(5))
+            .GetAwaiter().GetResult();
+        if (response?.Wizard is not Wizard wizard) {
+            InformSenderClient("Could not find your character.");
+
+            return;
+        }
+
+        wizard.GameStats.UnlockShadowMagic();
+        WizardCollection.UpdateCharacterGameStats(wizard);
+        InformSenderClient($"Shadow magic unlocked (up to {wizard.GameStats.m_shadowPipMax} shadow pips). Relog if the shadow gauge does not show in your next duel.");
+    }
+
+    private void ToggleSetting(CombatCheatFlags flag)
+        => Context.SessionActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATTOGGLESETTING { Flag = (uint) flag });
 
 }

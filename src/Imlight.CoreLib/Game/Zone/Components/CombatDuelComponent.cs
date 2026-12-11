@@ -41,7 +41,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 11/09/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -553,7 +553,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
                 return;
             case CombatMoveType.Attack:
-                HandleAttackMove(caster, message.SpellSelection, message.SpellTarget);
+                HandleAttackMove(caster, message.SpellSelection, message.SpellTarget, message.RawSpellTarget);
                 break;
             case CombatMoveType.Flee:
                 HandleFleeAction(caster);
@@ -615,6 +615,13 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         if (!_isActive) {
             return;
         }
+
+        // Those an Exit Combat spell cast out leave now that its cast has played.
+        EnactActionOnSubCircles(circle => {
+            if (circle.LeavesAtRoundEnd && circle.IsAlive) {
+                LeaveDuel(circle);
+            }
+        });
 
         // Iterate through dead creature participants and remove them from the duel.
         // Players can be healed and therefore don't need to be removed.
@@ -857,15 +864,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     private void ReceiveCheatInstantCinematics(COMBAT_106_PROTOCOL.MSG_CHEATINSTANTCINEMATICS message)
         => CheatInstantCinematics = message.Enabled;
 
-    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE))]
-    private void ReceiveCheatNoFizzle(COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE message) {
-        var subCircle = SubCircles.FirstOrDefault(x => x.ParticipantActor == message.Actor);
-        if (subCircle is null) {
-            return;
-        }
-
-        subCircle.CheatNoFizzle = message.Enabled;
-    }
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS))]
+    private void ReceiveCheatSettings(COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS message)
+        => SubCircles.FirstOrDefault(x => x.ParticipantActor == message.Actor)?.SetCheatFlags((CombatCheatFlags) message.Flags);
 
     [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_PVPVICTORYSEEN))]
     private void ReceivePvPVictorySeen(COMBAT_106_PROTOCOL.MSG_PVPVICTORYSEEN message) {
@@ -1000,6 +1001,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         Duel = CreateDuelWithDefaults();
         SubCircles = CreateDuelActorSubCircles(_sigilTemplate);
         CombatResolver = new Combat.CombatResolver(Duel, SubCircles);
+        CombatResolver.Cheats.ZoneState = Entity.Zone?.ScriptState;
 
         // Determine which team goes up first. Tutorial duels override this with the golems first.
         Duel.m_firstTeamToAct = (int) DetermineFirstTeam();
@@ -1227,6 +1229,13 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     }
 
     private void SpawnAndAssignMinion(uint creatureTid, CombatDuelSubCircle caster) {
+        // A creature's summons (a boss calling in helpers) join the creatures, like those a cheat brings in.
+        if (!Duel.m_bPVP && caster.OccupiedTeam == CombatTeam.Monster) {
+            SpawnCheatCreatures(creatureTid, caster, 1);
+
+            return;
+        }
+
         if (HasLivingMinion(caster)) {
             Logger.Debug("Duel {DuelId} | minion summon (tid {CreatureTid}) refused, slot {Owner} already has a minion.",
                 Logger.Args(Duel.m_duelID.Full, creatureTid, caster.SlotIndex));
@@ -1234,7 +1243,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             return;
         }
 
-        // A PvE minion fights for the wizards whoever summoned it; in PvP it fights for its summoner.
+        // A wizard's minion fights for the wizards; in PvP a minion fights for its summoner.
         var slot = Duel.m_bPVP ? GetAvailableSubCircle(caster.OccupiedTeam) : GetAvailableSubCircleTeamPlayer();
         if (slot is null) {
             Logger.Debug("Duel {DuelId} | minion summon (tid {CreatureTid}) skipped, no free slot on the side of the caster.",
@@ -1243,24 +1252,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             return;
         }
 
-        var template = CoreObjectFactory.GetCoreTemplate(creatureTid);
-        if (template is null) {
-            Logger.Warning("Duel {0} | minion summon: no template for creature tid {1}.",
-                Logger.Args(Duel.m_duelID.Full, creatureTid));
-
-            return;
-        }
-
-        var centre = Entity.ActiveGameObject?.m_location ?? (caster?.ParticipantObject?.m_location ?? default);
-        var info = new CoreObjectInfo {
-            m_templateID = creatureTid,
-            m_location = centre,
-            m_fScale = 1.0f,
-        };
-        var minionObj = CoreObjectFactory.FinalizeCoreObject(info, template);
-        minionObj = CoreObjectFactory.InitializeCoreObjectBehaviors(minionObj, template);
-
-        var minionActor = Entity.SpawnCombatMinionActor(minionObj, template);
+        var (minionActor, minionObj) = CreateCombatCreature(creatureTid, caster);
         if (minionActor is null) {
             return;
         }
@@ -1280,6 +1272,58 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
 
         Logger.Debug("Duel {DuelId} | summoned minion tid {CreatureTid} into player-team slot {Slot} (caught up next round).",
             Logger.Args(Duel.m_duelID.Full, creatureTid, slot.SlotIndex));
+    }
+
+    /// <summary>
+    /// Brings creatures a cheat calls into open circles of the caster's side, as many as there are circles for. They join
+    /// the duel with the next round.
+    /// </summary>
+    /// <returns>How many came.</returns>
+    internal int SpawnCheatCreatures(uint creatureTid, CombatDuelSubCircle caster, int count) {
+        var spawned = 0;
+        while (spawned < count && GetAvailableSubCircle(caster.OccupiedTeam) is { } slot) {
+            var (actor, creature) = CreateCombatCreature(creatureTid, caster);
+            if (actor is null) {
+                break;
+            }
+
+            slot.SpawnedByCheat = true;
+            if (!AssignParticipantToSubCircle(slot, actor, creature)) {
+                slot.SpawnedByCheat = false;
+                actor.Tell(PoisonPill.Instance);
+
+                break;
+            }
+
+            spawned++;
+            Logger.Debug("Duel {DuelId} | A cheat brought creature tid {CreatureTid} into slot {Slot}.",
+                Logger.Args(Duel.m_duelID.Full, creatureTid, slot.SlotIndex));
+        }
+
+        return spawned;
+    }
+
+    /// <summary>
+    /// A creature made for the duel alone (a minion, or one a cheat brings in), standing at the sigil until it is placed.
+    /// </summary>
+    private (IActorRef Actor, CoreObject Creature) CreateCombatCreature(uint creatureTid, CombatDuelSubCircle caster) {
+        var template = CoreObjectFactory.GetCoreTemplate(creatureTid);
+        if (template is null) {
+            Logger.Warning("Duel {0} | No template for creature tid {1}.", Logger.Args(Duel.m_duelID.Full, creatureTid));
+
+            return (null, null);
+        }
+
+        var centre = Entity.ActiveGameObject?.m_location ?? (caster?.ParticipantObject?.m_location ?? default);
+        var info = new CoreObjectInfo {
+            m_templateID = creatureTid,
+            m_location = centre,
+            m_fScale = 1.0f,
+        };
+        var creature = CoreObjectFactory.FinalizeCoreObject(info, template);
+        creature = CoreObjectFactory.InitializeCoreObjectBehaviors(creature, template);
+
+        return (Entity.SpawnCombatMinionActor(creature, template), creature);
     }
 
     private bool HasLivingMinion(CombatDuelSubCircle owner) {
@@ -1575,12 +1619,13 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     }
 
     /// <summary>
-    /// True for an enchantment card: every effect of it targets a spell (kSpell), such as Monstrology's Extract cards.
+    /// True for an enchantment card: every effect of it targets a spell (kSpell), such as Monstrology's Extract cards, or
+    /// certain spells (kSpecificSpells: a Mutate card).
     /// </summary>
     private static bool IsEnchantmentCard(Spell spell)
         => spell is not null
         && CoreObjectFactory.GetCoreTemplate(spell.m_templateID) is SpellTemplate { m_effects.Count: > 0 } template
-        && template.m_effects.All(effect => effect.m_effectTarget == kEffectTarget.kSpell);
+        && template.m_effects.All(effect => effect.m_effectTarget is kEffectTarget.kSpell or kEffectTarget.kSpecificSpells);
 
     /// <summary>
     /// Enchants a card in the hand with an enchantment card: the enchantment card is spent, the card it enchants
@@ -1599,7 +1644,36 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
 
         Imlight.CoreLib.Game.Combat.CombatResolver.SpendCard(caster, enchantment);
+
+        // A Mutate card turns the card into another spell in place, as the client's handler does: its template becomes
+        // the mutation's (kModifyCardMutation's param), the first template is kept in m_premutationSpellID, and the
+        // Mutate card is its enchantment.
+        var mutation = (CoreObjectFactory.GetCoreTemplate(enchantment.m_templateID) as SpellTemplate)?.m_effects
+            .FirstOrDefault(x => x?.m_effectType == kSpellEffects.kModifyCardMutation);
+        if (mutation is not null) {
+            if (Imlight.CoreLib.Game.Spells.SpellFactory.GetSpell((uint) mutation.m_effectParam) is { } mutated) {
+                Logger.Debug("Duel {0} | Slot {1} | Mutated {2} into {3}",
+                    Logger.Args(Duel.m_duelID.Full, caster.SlotIndex, target.m_templateID, mutated.m_templateID));
+                if (target.m_premutationSpellID == 0) {
+                    target.m_premutationSpellID = target.m_templateID;
+                }
+
+                target.m_templateID = mutated.m_templateID;
+                target.m_accuracy = mutated.m_accuracy;
+                target.m_pipCost = mutated.m_pipCost;
+                target.m_magicSchoolID = mutated.m_magicSchoolID;
+                target.m_enchantment = enchantment.m_templateID;
+                target.m_enchantedThisCombat = true;
+            }
+
+            SendCurrentCombatHand(caster);
+
+            return;
+        }
+
         target.m_enchantment = enchantment.m_templateID;
+        // Its accuracy, rank and cloak change on the card itself; the rest when it is cast (CombatEnchantments).
+        Imlight.CoreLib.Game.Combat.CombatEnchantments.EnchantCard(target, CoreObjectFactory.GetCoreTemplate(enchantment.m_templateID) as SpellTemplate);
         target.m_enchantmentSpellIsItemCard = enchantment.m_itemCard;
         target.m_enchantedThisCombat = true;
 
@@ -1617,7 +1691,7 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         }
     }
 
-    private void HandleAttackMove(CombatDuelSubCircle caster, int spellSelection, uint spellTarget) {
+    private void HandleAttackMove(CombatDuelSubCircle caster, int spellSelection, uint spellTarget, uint rawSpellTarget) {
         var spell = caster.GetSpellFromLastHand((byte) spellSelection);
         if (spell is null) {
             Logger.Warning("Duel {0} | Slot {1} | Attack received for an empty hand slot ({2}).",
@@ -1646,12 +1720,27 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
             target = SubCircles[spellTarget];
         }
 
-        CombatResolver.AddCombatMove(CombatMoveType.Attack, caster, target, spell);
+        CombatResolver.AddCombatMove(CombatMoveType.Attack, caster, target, spell, PickedTargets(spell, rawSpellTarget));
 
         // Minions are AI-driven; their telegraph comes from ResendMinionMoveSelections, not an echo.
         if (!caster.IsSummonedMinion && !caster.IsAiCreature) {
             SendCombatMoveSelection(caster.OccupiedTeam, caster.ParticipantObject.m_globalID, (byte) CombatMoveType.Attack, spell, (byte) spellTarget);
         }
+    }
+
+    /// <summary>
+    /// The circles a wizard picked for a pick-your-targets spell: the client's target is a mask with a bit for each circle
+    /// (one bit for any other spell). Null for a spell that picks none.
+    /// </summary>
+    private List<CombatDuelSubCircle> PickedTargets(Spell spell, uint rawSpellTarget) {
+        var template = CoreObjectFactory.GetCoreTemplate(spell.m_templateID) as SpellTemplate;
+        if (!CombatActionResolver.PicksTargets(template)) {
+            return null;
+        }
+
+        return [.. Enumerable.Range(0, Math.Min(SubCircles.Length, 32))
+            .Where(slot => (rawSpellTarget & (1u << slot)) != 0 && SubCircles[slot].Occupied)
+            .Select(slot => SubCircles[slot])];
     }
 
     private void HandleChangeMindAction(CombatDuelSubCircle caster) {
@@ -1706,6 +1795,26 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         if (AliveAndInDuelPlayerCount <= 0) {
             EndDuel();
         }
+    }
+
+    /// <summary>
+    /// Takes a participant out of the duel standing (an Exit Combat spell): a wizard goes back to the world where they
+    /// stand, without fleeing's cost; a creature leaves as one that survived.
+    /// </summary>
+    private void LeaveDuel(CombatDuelSubCircle circle) {
+        var actor = circle.ParticipantActor;
+        var id = circle.ParticipantObject.m_globalID;
+        if (circle.IsHumanPlayer) {
+            actor.Tell(new GAME_5_PROTOCOL.MSG_ENTERSTATE { GameObjectID = id, State = (uint) NPCStates.Idle });
+        }
+        else {
+            actor.Tell(new COMBAT_106_PROTOCOL.MSG_COMBATDEATH { Survived = true });
+        }
+
+        circle.RemoveParticipant();
+        ZoneBroadcast(new DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATREMOVE { DuelID = SigilId, ParticipantID = id });
+        Logger.Debug("Duel {0} | Slot {1} | Participant left the duel (Exit Combat).",
+            Logger.Args(Duel.m_duelID.Full, circle.SlotIndex));
     }
 
     private static CombatTeam DetermineFirstTeam()
@@ -1789,6 +1898,9 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
     }
 
     private void EndDuel() {
+        // A pact still open comes due as the fight ends.
+        EnactActionOnSubCircles(CombatShadow.SettleAtFightEnd);
+
         if (IsPvPDuel) {
             EndPvPDuel();
 
@@ -1968,7 +2080,8 @@ internal sealed class CombatDuelComponent(ZoneEntity entity)
         var adjectivesPerDefeatedMob = new List<List<string>>();
         var templateIdsOfDefeatedMobs = new List<ulong>();
         EnactActionOnSubCircles(circle => {
-            if (circle.OccupiedTeam == CombatTeam.Monster) {
+            // A creature a cheat brought in is part of its summoner's fight, not a kill of its own.
+            if (circle.OccupiedTeam == CombatTeam.Monster && !circle.SpawnedByCheat) {
                 var mobTemplateId = circle.ParticipantObject.m_templateID;
                 var mobTemplate = CoreObjectFactory.GetCoreTemplate(mobTemplateId);
                 if (mobTemplate is null) {

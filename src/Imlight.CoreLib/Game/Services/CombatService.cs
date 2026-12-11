@@ -37,7 +37,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -76,7 +76,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
 
     private IActorRef _currentDuelActor;
     private bool _cheatInstantCinematics;
-    private bool _cheatNoFizzle;
+    private CombatCheatFlags _cheatFlags;
     private ulong _cachedMountId;
 
     protected static Props Props(SessionActor parentActor)
@@ -97,9 +97,9 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             });
         }
 
-        if (_cheatNoFizzle) {
-            _currentDuelActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE {
-                Enabled = true,
+        if (_cheatFlags != CombatCheatFlags.None) {
+            _currentDuelActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+                Flags = (uint) _cheatFlags,
                 Actor = SessionActor.ActorRef
             });
         }
@@ -246,18 +246,35 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             : "Instant spell cinematics disabled for your duels.");
     }
 
-    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLENOFIZZLE))]
-    private void ReceiveCheatToggleNoFizzle(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLENOFIZZLE message) {
-        _cheatNoFizzle = !_cheatNoFizzle;
-
-        _currentDuelActor?.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE {
-            Enabled = _cheatNoFizzle,
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_QUERYCHEATSETTINGS))]
+    private void ReceiveQueryCheatSettings(COMBAT_106_PROTOCOL.MSG_QUERYCHEATSETTINGS message)
+        => Sender.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+            Flags = (uint) _cheatFlags,
             Actor = SessionActor.ActorRef
         });
 
-        InformGameClient(_cheatNoFizzle
-            ? "Spell fizzling disabled for your duels."
-            : "Spell fizzling enabled for your duels.");
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLESETTING))]
+    private void ReceiveCheatToggleSetting(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLESETTING message) {
+        var flag = (CombatCheatFlags) message.Flag;
+        _cheatFlags ^= flag;
+        var enabled = (_cheatFlags & flag) != 0;
+
+        _currentDuelActor?.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+            Flags = (uint) _cheatFlags,
+            Actor = SessionActor.ActorRef
+        });
+
+        var what = flag switch {
+            CombatCheatFlags.NoFizzle => "Never fizzle",
+            CombatCheatFlags.AlwaysFizzle => "Always fizzle",
+            CombatCheatFlags.Invincible => "God mode",
+            CombatCheatFlags.AlwaysCrit => "Always crit",
+            CombatCheatFlags.BlockCrit => "Block every crit on you",
+            CombatCheatFlags.MaxStun => "Stuns always land",
+            CombatCheatFlags.PipConvert => "Pips at full always convert to power pips",
+            _ => flag.ToString(),
+        };
+        InformGameClient($"{what}: {(enabled ? "on" : "off")} for your duels.");
     }
 
     [MessageHandler(typeof(DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATMOVE))]

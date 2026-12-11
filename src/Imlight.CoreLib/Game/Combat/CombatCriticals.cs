@@ -37,12 +37,15 @@
  * rating against K alone, so they can never be blocked, and land the full
  * x2. Vengeance and Conviction add to their side of the roll, then are
  * consumed. Crits are gated by the config's level threshold.
+ * The effect types a crit multiplies are the client's (IsCritEligible); the
+ * client multiplies each one per target from the action's crit list, after
+ * its wards and resist, so the server must multiply the same ones.
  * 
  * TODO:
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -59,6 +62,35 @@ internal static class CombatCriticals {
     private const float RATING_K_MAX = 400f;
     private const float RATING_K_SLOPE = 1.25f;
     private const int RATING_K_BASE_LEVEL = 10;
+
+    /// <summary>
+    /// Whether a crit multiplies an effect of this type: the client's own list (ProcessCriticalHitEffect's check), which
+    /// leaves out kDamageNoCrit and every effect that is not damage or healing.
+    /// </summary>
+    internal static bool IsCritEligible(kSpellEffects type) => type is kSpellEffects.kDamage
+        or kSpellEffects.kHeal or kSpellEffects.kHealPercent or kSpellEffects.kStealHealth
+        or kSpellEffects.kDamageOverTime or kSpellEffects.kHealOverTime or kSpellEffects.kAfterlife
+        or kSpellEffects.kDeferredDamage or kSpellEffects.kDamagePerTotalPipPower or kSpellEffects.kDivideDamage
+        or kSpellEffects.kHealByWard;
+
+    /// <summary>
+    /// Whether a crit-eligible type heals (its roll has no block side).
+    /// </summary>
+    internal static bool IsCritHeal(kSpellEffects type) => type is kSpellEffects.kHeal or kSpellEffects.kHealPercent
+        or kSpellEffects.kHealOverTime or kSpellEffects.kHealByWard;
+
+    /// <summary>
+    /// A crit on an amount, as the client's: the multiplier times the amount in single precision, truncated.
+    /// </summary>
+    internal static int Apply(int amount, float critMultiplier)
+        => critMultiplier == 1f ? amount : (int) (critMultiplier * (float) amount);
+
+    /// <summary>
+    /// A crit on damage to a target: none when the target blocks every crit (its AlwaysBlockCrit cheat; the client marks
+    /// its crit list entry blocked and multiplies only heals then).
+    /// </summary>
+    internal static int ApplyToDamage(CombatDuelSubCircle target, int amount, float critMultiplier)
+        => target.CheatBlockCrit ? amount : Apply(amount, critMultiplier);
 
     internal static float RatingToChance(float rating, int level) {
         if (rating <= 0f) {
@@ -110,26 +142,21 @@ internal static class CombatCriticals {
         return 2f - 3f * block / denominator;
     }
 
-    private static float GetCritBoostPercent(CombatDuelSubCircle caster) {
-        var boost = caster._hangingEffects.FirstOrDefault(x => x.m_effectType == kSpellEffects.kCritBoost);
-        if (boost is null) {
-            return 0f;
+    private static float GetCritBoostPercent(CombatDuelSubCircle caster) => TakePercent(caster, kSpellEffects.kCritBoost);
+
+    private static float GetCritBlockPercent(CombatDuelSubCircle target) => TakePercent(target, kSpellEffects.kCritBlock);
+
+    // An aura's boost or block counts on every cast; a charm's or ward's is spent (the oldest of them).
+    private static float TakePercent(CombatDuelSubCircle circle, kSpellEffects type) {
+        var aura = CombatAuras.Held(circle).Where(x => x.m_effectType == type).Sum(x => x.m_effectParam) / 100f;
+        var hanging = circle._hangingEffects.FirstOrDefault(x => x.m_effectType == type);
+        if (hanging is null) {
+            return aura;
         }
 
-        caster._hangingEffects.Remove(boost);
+        circle._hangingEffects.Remove(hanging);
 
-        return boost.m_effectParam / 100f;
-    }
-
-    private static float GetCritBlockPercent(CombatDuelSubCircle target) {
-        var block = target._hangingEffects.FirstOrDefault(x => x.m_effectType == kSpellEffects.kCritBlock);
-        if (block is null) {
-            return 0f;
-        }
-
-        target._hangingEffects.Remove(block);
-
-        return block.m_effectParam / 100f;
+        return aura + hanging.m_effectParam / 100f;
     }
 
     private static float GetCriticalRating(CombatDuelSubCircle sc, string school) {

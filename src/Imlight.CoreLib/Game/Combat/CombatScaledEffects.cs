@@ -37,10 +37,11 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
+using System.Linq;
 using Imcodec.ObjectProperty.TypeCache;
 
 namespace Imlight.CoreLib.Game.Combat;
@@ -66,14 +67,15 @@ internal static class CombatScaledEffects {
                                 CombatDuelSubCircle caster,
                                 CombatDuelSubCircle[] targets,
                                 CombatEffectContext context) {
+        // Only kDamageNoCrit is outside the client's crit list (CombatCriticals.IsCritEligible).
         var noCritContext = context with { CritMultiplier = 1f };
 
         return effect.m_effectType switch {
             kSpellEffects.kDamageNoCrit => ApplyAs(effect, kSpellEffects.kDamage, effect.m_effectParam, charms, caster, targets, noCritContext),
-            kSpellEffects.kDamagePerTotalPipPower => ApplyDamagePerPip(effect, charms, caster, targets, context),
-            kSpellEffects.kDivideDamage => ApplyDividedDamage(effect, charms, caster, targets, noCritContext),
-            kSpellEffects.kHealPercent => ApplyPercentHeal(effect, charms, caster, targets, noCritContext),
-            kSpellEffects.kHealByWard => ApplyHealByWard(effect, caster, targets),
+            kSpellEffects.kDamagePerTotalPipPower => ApplyDamagePerPip(effect, caster, targets, context),
+            kSpellEffects.kDivideDamage => ApplyDividedDamage(effect, charms, caster, targets, context),
+            kSpellEffects.kHealPercent => ApplyPercentHeal(effect, charms, caster, targets, context),
+            kSpellEffects.kHealByWard => ApplyHealByWard(effect, charms, caster, targets, context.CritMultiplier),
             _ => 0.0f,
         };
     }
@@ -93,11 +95,12 @@ internal static class CombatScaledEffects {
     }
 
     private static float ApplyDamagePerPip(SpellEffect effect,
-                                           SpellEffect[] charms,
                                            CombatDuelSubCircle caster,
                                            CombatDuelSubCircle[] targets,
                                            CombatEffectContext context) {
-        // The target's own pips count: a power pip counts twice, and m_numRounds is the damage per pip.
+        // The target's own pips times m_numRounds, as plain damage. The client sets that amount after its caster passes, which
+        // met the effect's placeholder amount (-1) and so changed nothing (the charms are still spent): no blade, damage stat
+        // or global boosts it; only the target's wards, resist and a crit reach it.
         var cinematicTime = 0.0f;
 
         foreach (var target in targets) {
@@ -106,7 +109,10 @@ internal static class CombatScaledEffects {
                 continue;
             }
 
-            cinematicTime += ApplyAs(effect, kSpellEffects.kDamage, pips * effect.m_numRounds, charms, caster, [target], context);
+            var converted = CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId);
+            converted.m_effectType = kSpellEffects.kDamage;
+            converted.m_effectParam = pips * effect.m_numRounds;
+            cinematicTime += CombatEffectApplicator.ApplyUnboostedDamage(converted, caster, [target], context.CritMultiplier);
         }
 
         return cinematicTime;
@@ -118,8 +124,9 @@ internal static class CombatScaledEffects {
             return 0;
         }
 
-        // todo: the client also counts school pips twice; they are not added here.
-        return pipCount.m_genericPips + pipCount.m_powerPips * 2;
+        // As the client's preparation of the effect (its pip power for the participant's own school): pips once, power and
+        // school pips twice. The effect then plays as plain damage of that times m_numRounds.
+        return 2 * CombatPipPayment.TotalPips(pipCount) - pipCount.m_genericPips;
     }
 
     private static float ApplyDividedDamage(SpellEffect effect,
@@ -131,8 +138,12 @@ internal static class CombatScaledEffects {
             return 0.0f;
         }
 
-        // todo: the client divides by a count it is handed with the target list; the target count is assumed.
-        return ApplyAs(effect, kSpellEffects.kDamage, effect.m_effectParam / targets.Length, charms, caster, targets, context);
+        // As the client's preparation of the effect: the amount over the number of targets picked, as whole numbers, then
+        // plain damage (nothing when either is 0). Every divide spell picks its targets (kMultiTargetEnemy).
+        var converted = CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId);
+        converted.m_effectType = kSpellEffects.kDamage;
+
+        return CombatEffectApplicator.ApplyDividedDamage(converted, charms, caster, targets, context.CritMultiplier);
     }
 
     private static float ApplyPercentHeal(SpellEffect effect,
@@ -163,23 +174,30 @@ internal static class CombatScaledEffects {
         return cinematicTime;
     }
 
-    private static float ApplyHealByWard(SpellEffect effect, CombatDuelSubCircle caster, CombatDuelSubCircle[] targets) {
-        // Spends up to m_numRounds of the caster's beneficial wards; each one heals m_effectParam, plus m_paramPerRound once.
-        // todo: whether the client's ward count includes wards that cannot be removed is unconfirmed; they are left out.
-        var spent = CombatHangingEffects.Take(caster, CombatHangingEffects.HangingKind.Ward, kHangingDisposition.kBeneficial,
-            Math.Max(effect.m_numRounds, 0), effect.m_bypassProtection);
-        if (spent.Count == 0) {
+    private static float ApplyHealByWard(SpellEffect effect, SpellEffect[] charms, CombatDuelSubCircle caster, CombatDuelSubCircle[] targets,
+                                         float critMultiplier) {
+        // As the client's handler: it counts the caster's beneficial wards with no rounds (those that cannot be removed too)
+        // and does nothing without one; the heal is m_effectParam for each, up to m_numRounds, plus m_paramPerRound once;
+        // then up to m_numRounds of them are removed by the removal rules (protection, bypass).
+        var count = caster._hangingEffects.Count(x => CombatHangingEffects.IsWard(x) && x.m_numRounds == 0
+                                                      && !CombatHangingEffects.IsHarmful(x));
+        if (count == 0) {
             return 0.0f;
         }
 
-        var heal = spent.Count * effect.m_effectParam + effect.m_paramPerRound;
+        var maxCount = Math.Max(effect.m_numRounds, 0);
+        var spent = CombatHangingEffects.Take(caster, CombatHangingEffects.HangingKind.Ward, kHangingDisposition.kBeneficial,
+            maxCount, effect.m_bypassProtection);
+        // The caster's heal charms meet the per-ward amount first (the client's charm pass runs before the effect).
+        var perWard = CombatEffectApplicator.ApplyHealingCharms(charms, effect, effect.m_effectParam);
+        var heal = Math.Min(count, maxCount) * perWard + effect.m_paramPerRound;
         foreach (var target in targets) {
             if (target.IsAlive) {
-                target.HealParticipant(heal);
+                target.HealParticipant(CombatCriticals.Apply(heal, critMultiplier));
             }
         }
 
-        return spent.Count * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+        return spent.Count * CombatHangingEffects.BurnTime;
     }
 
 }

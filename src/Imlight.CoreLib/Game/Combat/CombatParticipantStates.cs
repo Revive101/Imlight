@@ -38,7 +38,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System.Linq;
@@ -176,7 +176,7 @@ internal static class CombatParticipantStates {
             removed++;
         }
 
-        return removed * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+        return removed * CombatHangingEffects.BurnTime;
     }
 
 }
