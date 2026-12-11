@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty, Jeff
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 11/28/2026
  */
 
 using System;
@@ -53,6 +53,7 @@ using Imlight.CoreLib.Game.Housing;
 using Imlight.CoreLib.Game.Sigils;
 using Imlight.CoreLib.Game.WizBang;
 using Imlight.CoreLib.Game.World;
+using Imlight.CoreLib.Game.Zone.Components;
 using Imlight.CoreLib.Shared.Character;
 using Imlight.CoreLib.Shared.Items;
 using Imlight.CoreLib.Shared.Networking;
@@ -69,6 +70,7 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
     private const int ZONE_HEAL_TICK_INTERVAL_IN_SECONDS = 5;
     private const float TELEPORT_EFFECTS_TIME = 2.0f;
     private const string ENTER_ZONE_EVENT_NAME = "EnterZone";
+    private const string CANTRIP_RANK_EVENT_PREFIX = "CantripRank_";
     private const string DIALOG_ENTRY_EVENT_COMPLETION = "ENTRY";
 
     // The official server sends MSG_SERVERTRANSFER about 400 ms after the ACK; saving the wizard adds about 50 ms.
@@ -92,6 +94,15 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
     private const float SIGIL_COUNTDOWN_SECONDS = 10.0f;
     private const float SIGIL_YAW_ERROR_COMPENSATION = 1.58f; // Gamebryo yaw compensation
     private ZONE_102_PROTOCOL.MSG_STARTSIGILENTRY _activeSigilEntry;
+
+    // A door out of a dungeon waits for the client's confirmation; the door's trigger fires again and again while the
+    // player stands in it, so the question is asked again only after a while.
+    private const string EXIT_PROMPT_KEY = "GUI_InstanceExit";
+    // The client answers only "yes", so a declined prompt is known only by time: long enough that one walk into the
+    // door asks once, short enough that walking back in asks again.
+    private static readonly TimeSpan s_exitPromptRepeat = TimeSpan.FromSeconds(2);
+    private ZONE_102_PROTOCOL.MSG_ZONETRANSFER _pendingExit;
+    private DateTime _pendingExitAsked;
 
     private readonly CoreObjectSerializer _effectSerializer = new(
         versionable: false,
@@ -133,6 +144,10 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
 
     [MessageHandler(typeof(SERVICE_101_PROTOCOL.MSG_ATTACHCOMPLETE))]
     private void ReceivePostAttach(SERVICE_101_PROTOCOL.MSG_ATTACHCOMPLETE message) {
+        // Teleport effects that ran out are no longer the player's (the list lives as long as the server does).
+        RemoveNamedEffects("CantGoHome", onlyExpired: true);
+        RemoveNamedEffects("RecallHome", onlyExpired: true);
+
         // Send immediate effects.
         var wizard = GetActiveWizard();
         var timeHomeLastClicked = DateTimeOffset.FromUnixTimeSeconds(wizard.TimeHomeLastClicked);
@@ -193,7 +208,25 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
         string completionType = message.CompletionType;
         string entryEvent = message.EntryEvent;
         if (!string.Equals(completionType, DIALOG_ENTRY_EVENT_COMPLETION, StringComparison.OrdinalIgnoreCase)
+            && GetActiveGameObject() is { } player) {
+            PendingSpeeches.End(player.m_globalID.Full);
+        }
+
+        if (!string.Equals(completionType, DIALOG_ENTRY_EVENT_COMPLETION, StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrEmpty(entryEvent) || ZoneActor is null) {
+            return;
+        }
+
+        // "CantripRank_<n>": the wizard becomes Rank n in Cantrips if lower, which shows the HUD's cantrip (wand) button
+        // (Imlight's convention, for a dialog line's `event`). The client reports a line's event as it leaves the line,
+        // so the button is there for the line after it.
+        if (entryEvent.StartsWith(CANTRIP_RANK_EVENT_PREFIX, StringComparison.Ordinal)) {
+            if (byte.TryParse(entryEvent.AsSpan(CANTRIP_RANK_EVENT_PREFIX.Length), out var rank)
+                && GetActiveWizard() is { } novice && novice.GameStats.m_cantripLevel < rank) {
+                novice.UpdateCantripLevel(rank);
+                CantripService.SendCantripState(SessionActor.ActorRef, novice);
+            }
+
             return;
         }
 
@@ -206,6 +239,25 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONETRANSFER))]
     private void ReceiveZoneTransferRequest(ZONE_102_PROTOCOL.MSG_ZONETRANSFER message) {
+        // A door out of the player's dungeon: the client asks "If you leave a Dungeon you will lose all your
+        // progress..." first, and answers with the same message when the player agrees.
+        if (message.FromTrigger && !message.ExitConfirmed
+            && DungeonRuns.IsExit(GetActiveWizard()?.CharId ?? 0, GetActiveWizard()?.Zone, message.DestinationZone)) {
+            var asked = _pendingExit is not null && DateTime.UtcNow - _pendingExitAsked < s_exitPromptRepeat;
+            _pendingExit = message;
+            if (!asked) {
+                _pendingExitAsked = DateTime.UtcNow;
+                SendToSocket(new WIZARD_12_PROTOCOL.MSG_EXITCONFIRMTELEPORT {
+                    ZoneCRC = StringHash.Compute(GetActiveWizard().Zone),
+                    PromptKey = EXIT_PROMPT_KEY,
+                });
+                Logger.Debug("Asked character {CharId} to confirm leaving their dungeon for {Zone}.",
+                    Logger.Args(GetActiveWizard().CharId, message.DestinationZone));
+            }
+
+            return;
+        }
+
         if (_transferGate.IsQueued) {
             Logger.Debug("Refused a transfer to {Zone} for character {CharId}: a transfer is already in progress, gate {State}.",
                 Logger.Args(message.DestinationZone, GetActiveWizard()?.CharId, _transferGate.State));
@@ -289,6 +341,19 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
         LogTransferStep("ZONETRANSFERNACK received", previous, accepted);
     }
 
+    [MessageHandler(typeof(WIZARD_12_PROTOCOL.MSG_EXITCONFIRMTELEPORT))]
+    private void ReceiveExitConfirmTeleport(WIZARD_12_PROTOCOL.MSG_EXITCONFIRMTELEPORT message) {
+        var pending = _pendingExit;
+        _pendingExit = null;
+        if (pending is null) {
+            return;
+        }
+
+        Logger.Debug("Character {CharId} confirmed leaving their dungeon.", Logger.Args(GetActiveWizard()?.CharId));
+        pending.ExitConfirmed = true;
+        ReceiveZoneTransferRequest(pending);
+    }
+
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_STARTSIGILENTRY))]
     private void ReceiveStartSigilEntry(ZONE_102_PROTOCOL.MSG_STARTSIGILENTRY message) {
         if (_transferGate.IsQueued || _activeSigilEntry is not null) {
@@ -367,14 +432,28 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
         var entry = _activeSigilEntry;
         _activeSigilEntry = null;
         var roomOwner = entry.RoomOwnerCharId != 0 ? entry.RoomOwnerCharId : wizard.CharId;
-        if (entry.SigilRef is not null) {
+        // Return to where the player stood on the pad: the pad's own location is the sigil object's, inside its
+        // collision, which leaves the player stuck on coming back.
+        var returnLocation = Util.GetCompactStringFromVector(wizard.Location, wizard.Orientation);
+        // A dungeon run waiting outside for the player is entered again as it is.
+        var resuming = entry.SigilRef is null && DungeonRuns.CanResume(wizard.CharId, entry.DestinationZone);
+        if (entry.SigilRef is null) {
+            // A dungeon sigil: a dungeon run starts, which leaving through the sigil's zone resets (DungeonService).
+            TellOtherServices(new SERVICE_101_PROTOCOL.MSG_DUNGEONENTERING {
+                DestinationZone = entry.DestinationZone,
+                OwnerCharId = roomOwner,
+                ReturnZone = wizard.Zone,
+                ReturnLocation = returnLocation,
+            });
+        }
+        else {
             entry.SigilRef.Tell(new ZONE_102_PROTOCOL.MSG_SIGILOCCUPANTLEFT { CharId = wizard.CharId, Entered = true });
             TellOtherServices(new ZONE_102_PROTOCOL.MSG_SIGILROOMENTERING {
                 DestinationZone = entry.DestinationZone,
                 RoomOwnerCharId = roomOwner,
                 PartnerCharId = entry.PartnerCharId,
                 ReturnZone = wizard.Zone,
-                ReturnLocation = entry.SigilLoc,
+                ReturnLocation = returnLocation,
             });
         }
 
@@ -388,7 +467,7 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
             SendToClient = true,
             IsPrivate = true,
             OwnerCharId = roomOwner,
-            ResetInstance = entry.PartnerCharId == 0,
+            ResetInstance = entry.PartnerCharId == 0 && !resuming,
         };
 
         SendTeleportEffects();
@@ -620,6 +699,14 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
             };
 
             ZoneBroadcast(wizBangMsg, false);
+
+            return;
+        }
+
+        // Only worlds the wizard can see in the Spiral Door.
+        if (!WorldTeleportDoorComponent.WorldsFor(GetActiveWizard()).Contains(message.World)) {
+            Logger.Warning("Character {CharId} tried to teleport to world {World}, which they have not unlocked.",
+                Logger.Args(GetActiveWizard().CharId, message.World));
 
             return;
         }
@@ -1270,6 +1357,7 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
     }
 
     private void SendCantGoHomeEffect(DateTimeOffset unixTimeStart) {
+        RemoveNamedEffects("CantGoHome", onlyExpired: false);   // one at a time, so none is left behind
         var wizard = GetActiveWizard();
         NamedEffect effect = new NamedEffect {
             m_effectNameID = StringHash.Compute("CantGoHome"),
@@ -1328,6 +1416,37 @@ internal class ZoneService(SessionActor sessionActor) : MessageService(sessionAc
             Targets = ZoneBroadcastTarget.Players,
         };
         ReceiveZoneBroadcast(broadcastWrapper);
+    }
+
+    /// <summary>
+    /// Removes the character's effects of this name (only those past their end time, when onlyExpired), and tells
+    /// the client. A "CantGoHome" left on the character keeps the client's Go Home and hub buttons off for good.
+    /// </summary>
+    private void RemoveNamedEffects(string effectName, bool onlyExpired) {
+        var wizard = GetActiveWizard();
+        var id = StringHash.Compute(effectName);
+        var now = (uint) DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var gone = wizard.GameEffects.Where(e => e.m_effectNameID == id
+            && (!onlyExpired || (e is NamedEffect named && named.m_endTime <= now))).ToList();
+        foreach (var effect in gone) {
+            wizard.GameEffects.Remove(effect);
+            var removeEffect = new GAME_5_PROTOCOL.MSG_REMOVEEFFECT {
+                GameObjectID = wizard.GameObject.m_globalID,
+                EffectNameID = effect.m_effectNameID,
+                InternalID = effect.m_internalID,
+            };
+            SendToSocket(removeEffect);
+            ReceiveZoneBroadcast(new ZONE_102_PROTOCOL.MSG_ZONEBROADCAST {
+                Message = removeEffect,
+                Selfless = true,
+                Sender = SessionActor.ActorRef,
+                Targets = ZoneBroadcastTarget.Players,
+            });
+        }
+
+        if (gone.Count > 0) {
+            Logger.Debug("Removed {Count} {Effect} effect(s) from character {CharId}.", Logger.Args(gone.Count, effectName, wizard.CharId));
+        }
     }
 
     private void SendRemoveRecallHomeEffect() {

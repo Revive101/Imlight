@@ -36,14 +36,16 @@
  * 
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/22/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Spells;
 
 namespace Imlight.CoreLib.Game.Combat;
 
@@ -52,8 +54,28 @@ namespace Imlight.CoreLib.Game.Combat;
 /// </summary>
 internal static class CombatHangingEffects {
 
-    internal const float HANGING_EFFECT_CONSUME_TIME = 1.0f;
-    internal const float HANGING_EFFECT_ADD_TIME = 1.0f;
+    // The client plays each over-time tick, and a block that stops an effect, as its ActivateHanging stage: 2.0 s, the time
+    // between activations in the client's own log.
+    internal static float ActivateTime => SpellCinematics.GetOverTimeTickTime();
+
+    // The over-time effects in the ticking layout. A per-round amount of 0 is a real amount, so it cannot mark the layout;
+    // a weak table leaves the effect itself (and what the client is sent) untouched.
+    private static readonly ConditionalWeakTable<SpellEffect, object> s_ticking = new();
+    private static readonly object s_tickingMark = new();
+    // Every hanging effect that goes plays its own burn (SpellCinematics.GetBurnTime): a ward a hit or a tick uses (after the
+    // act), an over-time effect after its last tick, and a charm or ward removed, stolen, pushed or swapped. A charm a cast
+    // spends burns before the cast's turn (CharmBurnTime), a fizzled cast's accuracy charms too.
+    internal static float BurnTime => SpellCinematics.GetBurnTime(false);
+    internal static float CharmBurnTime => SpellCinematics.GetBurnTime(true);
+    // An over-time tick: its amount shown (the master ShowDamage stage, 1.0 s), then its activation. The client's log puts
+    // 3.10 s between ticks, 0.10 s more than the two stages, every time; the extra is counted so a round is not cut short.
+    private const float TICK_FRAME_SECONDS = 0.1f;
+    internal static float TickTime => SpellCinematics.GetShowDamageTime() + TICK_FRAME_SECONDS + ActivateTime;
+    /// <summary>
+    /// The time the client plays an effect being added to one participant (SpellCinematics.GetAddHangingTime).
+    /// </summary>
+    internal static float AddTime(SpellEffect effect, CombatEffectContext context)
+        => SpellCinematics.GetAddHangingTime(SpellFactory.GetBaseSpellName(context.SpellTemplateId), effect.m_actNum);
 
     private static readonly HangingKind[] s_kindOrder = [HangingKind.Charm, HangingKind.Ward, HangingKind.OverTime];
 
@@ -118,6 +140,35 @@ internal static class CombatHangingEffects {
                                                                            or kSpellEffects.kModifyIncomingDamageFlat
                                                                            or kSpellEffects.kModifyIncomingDamageOverTime
                                                                            or kSpellEffects.kModifyIncomingHealOverTime;
+
+    /// <summary>
+    /// Whether the hanging effect lasts its rounds: a pacify or taunt. (A charm or ward with rounds is an aura instead,
+    /// CombatAuras.PlaysAsAura; the client plays its wards on every hit from the aura, CombatResolver::ProcessMultiroundWards.)
+    /// </summary>
+    internal static bool IsMultiRound(SpellEffect effect)
+        => effect.m_numRounds > 0 && effect.m_effectType is kSpellEffects.kPacify or kSpellEffects.kTaunt;
+
+    /// <summary>
+    /// Counts the multi-round effects of every participant down at the round's end; those whose rounds run out burn.
+    /// </summary>
+    /// <param name="circles">The duel's participants.</param>
+    /// <returns>The cinematic time of the burns.</returns>
+    internal static float TickMultiRound(IEnumerable<CombatDuelSubCircle> circles) {
+        var cinematicTime = 0.0f;
+
+        foreach (var circle in circles) {
+            foreach (var effect in circle._hangingEffects.Where(IsMultiRound).ToList()) {
+                if (--effect.m_numRounds > 0) {
+                    continue;
+                }
+
+                circle._hangingEffects.Remove(effect);
+                cinematicTime += BurnTime;
+            }
+        }
+
+        return cinematicTime;
+    }
 
     /// <summary>
     /// Whether the effect is an over-time effect (damage, heal, deferred damage or a detonation marker).
@@ -242,7 +293,7 @@ internal static class CombatHangingEffects {
             hanging.RemoveAt(index);
 
             // A protected effect spends its protection and goes back as the newest.
-            // todo: whether a spent protection counts as a step of the count is a guess.
+            // As the client's remover, losing the protection is one step of the count.
             if (next.m_protected && !bypassProtection) {
                 next.m_protected = false;
                 hanging.Add(next);
@@ -261,15 +312,20 @@ internal static class CombatHangingEffects {
     /// </summary>
     /// <param name="participant">The participant that carries the effects.</param>
     /// <param name="effects">The instances to remove.</param>
-    internal static void RemoveInstances(CombatDuelSubCircle participant, IEnumerable<SpellEffect> effects) {
+    /// <returns>How many were removed (an aura's charm, which is not hanging, is not).</returns>
+    internal static int RemoveInstances(CombatDuelSubCircle participant, IEnumerable<SpellEffect> effects) {
         var hanging = participant._hangingEffects;
+        var removed = 0;
 
         foreach (var effect in effects) {
             var index = hanging.FindLastIndex(x => ReferenceEquals(x, effect));
             if (index >= 0) {
                 hanging.RemoveAt(index);
+                removed++;
             }
         }
+
+        return removed;
     }
 
     private static int FindNewestIndex(List<SpellEffect> hanging, HangingKind kinds, kHangingDisposition disposition) {
@@ -301,30 +357,39 @@ internal static class CombatHangingEffects {
     /// <param name="source">The effect to copy.</param>
     /// <param name="spellTemplateId">The template id of the spell that cast the effect.</param>
     /// <returns>The new instance.</returns>
-    internal static SpellEffect CopyForTarget(SpellEffect source, uint spellTemplateId) => new() {
-        m_effectType = source.m_effectType,
-        m_effectParam = source.m_effectParam,
-        m_disposition = source.m_disposition,
-        m_sDamageType = source.m_sDamageType,
-        m_damageType = source.m_damageType,
-        m_pipNum = source.m_pipNum,
-        m_actNum = source.m_actNum,
-        m_effectTarget = source.m_effectTarget,
-        m_numRounds = source.m_numRounds,
-        m_paramPerRound = source.m_paramPerRound,
-        m_healModifier = source.m_healModifier,
-        m_spellTemplateID = spellTemplateId,
-        m_enchantmentSpellTemplateID = source.m_enchantmentSpellTemplateID,
-        m_act = source.m_act,
-        m_cloaked = source.m_cloaked,
-        m_bypassProtection = source.m_bypassProtection,
-        m_armorPiercingParam = source.m_armorPiercingParam,
-        m_chancePerTarget = source.m_chancePerTarget,
-        m_protected = source.m_protected,
-        m_converted = source.m_converted,
-        m_rank = source.m_rank,
-        m_shadowPactCasterSC = source.m_shadowPactCasterSC,
-    };
+    internal static SpellEffect CopyForTarget(SpellEffect source, uint spellTemplateId) {
+        var copy = new SpellEffect {
+            m_effectType = source.m_effectType,
+            m_effectParam = source.m_effectParam,
+            m_disposition = source.m_disposition,
+            m_sDamageType = source.m_sDamageType,
+            m_damageType = source.m_damageType,
+            m_pipNum = source.m_pipNum,
+            m_actNum = source.m_actNum,
+            m_effectTarget = source.m_effectTarget,
+            m_numRounds = source.m_numRounds,
+            m_paramPerRound = source.m_paramPerRound,
+            m_healModifier = source.m_healModifier,
+            m_spellTemplateID = spellTemplateId,
+            m_enchantmentSpellTemplateID = source.m_enchantmentSpellTemplateID,
+            m_act = source.m_act,
+            m_cloaked = source.m_cloaked,
+            m_bypassProtection = source.m_bypassProtection,
+            m_armorPiercingParam = source.m_armorPiercingParam,
+            m_chancePerTarget = source.m_chancePerTarget,
+            m_protected = source.m_protected,
+            m_converted = source.m_converted,
+            m_rank = source.m_rank,
+            m_shadowPactCasterSC = source.m_shadowPactCasterSC,
+        };
+
+        // A copy of a ticking over-time effect (stolen, pushed) ticks on where it was.
+        if (IsTicking(source)) {
+            s_ticking.AddOrUpdate(copy, s_tickingMark);
+        }
+
+        return copy;
+    }
 
     /// <summary>
     /// Moves an over-time effect on by one tick in the client layout: the first tick turns the total in the effect param
@@ -333,23 +398,32 @@ internal static class CombatHangingEffects {
     /// <param name="effect">The hanging over-time effect.</param>
     /// <returns>The amount this tick delivers.</returns>
     internal static int AdvanceOverTime(SpellEffect effect) {
-        if (effect.m_paramPerRound == 0) {
-            var rounds = Math.Max(effect.m_numRounds, 1);
-            effect.m_paramPerRound = (int) (effect.m_effectParam / (float) rounds);
-            effect.m_effectParam = rounds;
-
-            // A total smaller than its round count would never settle on an amount, so it delivers nothing and ends.
-            if (effect.m_paramPerRound == 0) {
-                effect.m_effectParam = 0;
-
-                return 0;
-            }
-        }
-
+        MoveToTickLayout(effect);
         effect.m_effectParam--;
 
         return effect.m_paramPerRound;
     }
+
+    /// <summary>
+    /// Turns an untouched over-time effect's total into its per-round amount and the ticks left, once. A per-round amount
+    /// of 0 is kept and ticks out its rounds: the client plays every tick of a DoT resisted to nothing.
+    /// </summary>
+    internal static void MoveToTickLayout(SpellEffect effect) {
+        if (IsTicking(effect)) {
+            return;
+        }
+
+        var rounds = Math.Max(effect.m_numRounds, 1);
+        effect.m_paramPerRound = (int) (effect.m_effectParam / (float) rounds);
+        effect.m_effectParam = rounds;
+        s_ticking.AddOrUpdate(effect, s_tickingMark);
+    }
+
+    /// <summary>
+    /// Whether an over-time effect is in the ticking layout (its per-round amount and ticks left).
+    /// </summary>
+    internal static bool IsTicking(SpellEffect effect)
+        => s_ticking.TryGetValue(effect, out _);
 
     /// <summary>
     /// Gets what an over-time effect still has to deliver: the amount per tick times the ticks left, or the whole
@@ -358,9 +432,7 @@ internal static class CombatHangingEffects {
     /// <param name="effect">The hanging over-time effect.</param>
     /// <returns>The amount left to deliver.</returns>
     internal static int GetRemainingOverTime(SpellEffect effect)
-        => effect.m_paramPerRound != 0 || effect.m_numRounds == 0
-            ? effect.m_paramPerRound * effect.m_effectParam
-            : effect.m_effectParam;
+        => IsTicking(effect) ? effect.m_paramPerRound * effect.m_effectParam : effect.m_effectParam;
 
     /// <summary>
     /// Delivers one over-time tick to its carrier. A damage tick goes through the carrier's wards like a hit does,
@@ -369,25 +441,30 @@ internal static class CombatHangingEffects {
     /// <param name="carrier">The participant that carries the effect.</param>
     /// <param name="effect">The over-time effect that ticks.</param>
     /// <param name="amount">The amount to deliver.</param>
-    /// <returns>The cinematic time the wards used.</returns>
+    /// <returns>The tick's cinematic time: its lead-in and activation, and a burn for each ward it used.</returns>
     internal static float ApplyOverTimeTick(CombatDuelSubCircle carrier, SpellEffect effect, int amount) {
-        if (effect.m_effectType == kSpellEffects.kHealOverTime) {
-            // todo: are there wards that increase incoming healing? The client runs its ward pass on heal ticks too.
-            carrier.HealParticipant(amount);
+        // todo: the tick was measured on damage ticks; that a heal tick shows its amount as long is assumed.
+        var tickTime = TickTime;
 
-            return 0.0f;
+        if (effect.m_effectType == kSpellEffects.kHealOverTime) {
+            // The carrier's heal wards meet each heal tick, its heal bonus never does (the client's ProcDOTorHOT).
+            carrier.HealParticipant(CombatWards.ApplyIncomingHealWards(carrier, amount, effect.m_sDamageType));
+
+            return tickTime;
         }
 
-        // todo: the client runs its ward pass on every tick; that a tick consumes the wards it used is unconfirmed.
+        // The client's tick runs the same ward pass as a hit, with the same argument, so a tick spends the wards it used.
         var wards = CombatWards.FindAppliedWards(carrier, effect);
         wards = CombatWards.GetWardsBySchool([.. wards], effect.m_sDamageType, out _);
-        CombatDamageModifiers.PierceWards(wards, effect.m_armorPiercingParam);
+        var armorPiercing = CombatDamageModifiers.PierceWards(wards, effect.m_armorPiercingParam);
         var damage = CombatWards.GetIncomingDamageFromWards(wards, amount);
         damage = CombatDamageModifiers.ApplyIncomingCaps(wards, damage);
-        carrier.DamageParticipant(damage);
-        CombatWards.RemoveSpentWards(carrier, wards);
 
-        return wards.Count * HANGING_EFFECT_CONSUME_TIME;
+        // The carrier's resist meets each tick, after its wards (the client's ProcDOTorHOT).
+        damage = CombatEffectApplicator.ApplyTargetResist(carrier, effect.m_sDamageType, damage, armorPiercing);
+        carrier.DamageParticipant(damage);
+
+        return tickTime + CombatWards.RemoveSpentWards(carrier, wards) * BurnTime;
     }
 
     /// <summary>

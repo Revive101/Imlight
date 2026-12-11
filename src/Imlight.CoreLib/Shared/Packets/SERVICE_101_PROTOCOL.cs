@@ -269,4 +269,45 @@ internal sealed class SERVICE_101_PROTOCOL : IServerProtocol {
         public byte ServiceID { get; } = 101;
         public Mail Mail;
     }
+
+    /// <summary>
+    /// Told to the session's services by ZoneService when a dungeon sigil sends the player into a dungeon: a
+    /// dungeon run starts (see DungeonService).
+    /// </summary>
+    public class MSG_DUNGEONENTERING : IServerMessage {
+
+        public byte MessageOrder { get; } = 23;
+        public byte ServiceID { get; } = 101;
+
+        /// <summary>The dungeon's first zone.</summary>
+        public string DestinationZone;
+        /// <summary>The owner of the instance container that holds the dungeon.</summary>
+        public ulong OwnerCharId;
+        /// <summary>The zone of the sigil, where leaving through the dungeon's entrance leads.</summary>
+        public string ReturnZone;
+        /// <summary>The sigil pad's position, "X,Y,Z,heading".</summary>
+        public string ReturnLocation;
+
+    }
+
+    /// <summary>
+    /// Timer signal to DungeonService: the 30 minutes the player had to return to the dungeon they left are up.
+    /// </summary>
+    public class MSG_DUNGEONRECALLEXPIRED : IServerMessage {
+
+        public byte MessageOrder { get; } = 24;
+        public byte ServiceID { get; } = 101;
+
+    }
+
+    /// <summary>
+    /// Told to the session's services by DungeonService when the player's dungeon resets: its quests that the
+    /// player is not in the zone of go (QuestService).
+    /// </summary>
+    public class MSG_DUNGEONRESET : IServerMessage {
+
+        public byte MessageOrder { get; } = 25;
+        public byte ServiceID { get; } = 101;
+
+    }
 }

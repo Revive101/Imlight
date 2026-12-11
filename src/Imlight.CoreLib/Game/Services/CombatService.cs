@@ -37,7 +37,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -65,7 +65,7 @@ namespace Imlight.CoreLib.Game.Services;
 internal class CombatService(SessionActor sessionActor) : MessageService(sessionActor) {
 
     private const uint NO_AGGRO_EFFECT_STRINGID = 1618528611;
-    private const uint NO_AGGRO_EFFECT_DURATION_IN_SECONDS = 20;
+    private const uint NO_AGGRO_EFFECT_DURATION_IN_SECONDS = 5;
 
     private readonly CoreObjectSerializer _effectSerializer = new(
         behaviors: SerializerFlags.None
@@ -76,7 +76,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
 
     private IActorRef _currentDuelActor;
     private bool _cheatInstantCinematics;
-    private bool _cheatNoFizzle;
+    private CombatCheatFlags _cheatFlags;
     private ulong _cachedMountId;
 
     protected static Props Props(SessionActor parentActor)
@@ -97,9 +97,9 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             });
         }
 
-        if (_cheatNoFizzle) {
-            _currentDuelActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE {
-                Enabled = true,
+        if (_cheatFlags != CombatCheatFlags.None) {
+            _currentDuelActor.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+                Flags = (uint) _cheatFlags,
                 Actor = SessionActor.ActorRef
             });
         }
@@ -124,6 +124,11 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
         GetActiveWizard().IsInDuel = false;
         _currentDuelActor = null;
         EquipMountSubtle();
+
+        // Quitting the game mid-duel: the client logs out from here.
+        if (message.LoggingOut) {
+            return;
+        }
 
         // We've fled or have been defeated in this duel. Send us back to the world hub.
         var hubMsg = new ZONE_102_PROTOCOL.MSG_SENDTOHUB();
@@ -241,18 +246,35 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             : "Instant spell cinematics disabled for your duels.");
     }
 
-    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLENOFIZZLE))]
-    private void ReceiveCheatToggleNoFizzle(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLENOFIZZLE message) {
-        _cheatNoFizzle = !_cheatNoFizzle;
-
-        _currentDuelActor?.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATNOFIZZLE {
-            Enabled = _cheatNoFizzle,
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_QUERYCHEATSETTINGS))]
+    private void ReceiveQueryCheatSettings(COMBAT_106_PROTOCOL.MSG_QUERYCHEATSETTINGS message)
+        => Sender.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+            Flags = (uint) _cheatFlags,
             Actor = SessionActor.ActorRef
         });
 
-        InformGameClient(_cheatNoFizzle
-            ? "Spell fizzling disabled for your duels."
-            : "Spell fizzling enabled for your duels.");
+    [MessageHandler(typeof(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLESETTING))]
+    private void ReceiveCheatToggleSetting(COMBAT_106_PROTOCOL.MSG_CHEATTOGGLESETTING message) {
+        var flag = (CombatCheatFlags) message.Flag;
+        _cheatFlags ^= flag;
+        var enabled = (_cheatFlags & flag) != 0;
+
+        _currentDuelActor?.Tell(new COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS {
+            Flags = (uint) _cheatFlags,
+            Actor = SessionActor.ActorRef
+        });
+
+        var what = flag switch {
+            CombatCheatFlags.NoFizzle => "Never fizzle",
+            CombatCheatFlags.AlwaysFizzle => "Always fizzle",
+            CombatCheatFlags.Invincible => "God mode",
+            CombatCheatFlags.AlwaysCrit => "Always crit",
+            CombatCheatFlags.BlockCrit => "Block every crit on you",
+            CombatCheatFlags.MaxStun => "Stuns always land",
+            CombatCheatFlags.PipConvert => "Pips at full always convert to power pips",
+            _ => flag.ToString(),
+        };
+        InformGameClient($"{what}: {(enabled ? "on" : "off")} for your duels.");
     }
 
     [MessageHandler(typeof(DOODLEDOUG_MESSAGES_51_PROTOCOL.MSG_COMBATMOVE))]
@@ -265,6 +287,11 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             return;
         }
 
+        Logger.Debug("Session {SessionId} combat move: type {Type}, card {Card}, raw target {Target} (0x{TargetHex}), " +
+                     "shadow pact target {ShadowPact}, tiered spell {Tiered}",
+            Logger.Args(SessionActor.SessionID, message.MoveType, message.SpellSelection, message.SpellTarget,
+                message.SpellTarget.ToString("X"), message.ShadowPactTarget, message.SelectedTieredSpellID));
+
         // The spell target given by the client is logarithmic. We need to convert it to a linear scale.
         // A selection of 0 means a target of self.
         int actualSelection = (int) Math.Log(message.SpellTarget, 2);
@@ -274,6 +301,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
             MoveType = message.MoveType,
             SpellSelection = message.SpellSelection,
             SpellTarget = (uint) actualSelection,
+            RawSpellTarget = message.SpellTarget,
             TimeLeft = message.TimeLeft
         };
         _currentDuelActor.Tell(msg);
@@ -283,21 +311,7 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
     private void ReceiveNoAggroGraceOver()
         => RemoveNoAggroEffect();
 
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_CLIENTMOVE))]
-    private void ReceiveClientMove(GAME_5_PROTOCOL.MSG_CLIENTMOVE message) {
-        var wizard = GetActiveWizard();
-        if (wizard is not null && wizard.IsInCombatGrace) {
-            RemoveNoAggroEffect();
-        }
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_JUMP))]
-    private void ReceiveClientJump(GAME_5_PROTOCOL.MSG_JUMP message) {
-        var wizard = GetActiveWizard();
-        if (wizard is not null && wizard.IsInCombatGrace) {
-            RemoveNoAggroEffect();
-        }
-    }
+    // Moving or jumping does not end the grace: it is there so the player can walk out of harm's way.
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_SENDTOHUB))]
     private void ReceiveSendToHub(ZONE_102_PROTOCOL.MSG_SENDTOHUB message) {
@@ -308,14 +322,6 @@ internal class CombatService(SessionActor sessionActor) : MessageService(session
 
     [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT))]
     private void ReceiveClientDisconnect(GAME_5_PROTOCOL.MSG_CLIENT_DISCONNECT message) {
-        if (_currentDuelActor != null) {
-            GetActiveWizard().IsInDuel = false;
-        }
-        _currentDuelActor?.Tell(message, SessionActor.ActorRef);
-    }
-
-    [MessageHandler(typeof(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT))]
-    private void ReceiveQueryLogout(GAME_5_PROTOCOL.MSG_QUERY_LOGOUT message) {
         if (_currentDuelActor != null) {
             GetActiveWizard().IsInDuel = false;
         }

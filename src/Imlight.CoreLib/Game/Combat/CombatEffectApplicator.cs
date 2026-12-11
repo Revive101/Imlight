@@ -34,15 +34,17 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/11/2026
  */
 
 using System.Collections.Generic;
 using Imlight.Common;
 using Imlight.CoreLib.Game.Spells;
+using Imcodec.Cryptography;
 using Imcodec.ObjectProperty.TypeCache;
 using System;
 using System.Linq;
+using Imlight.CoreLib.Shared.Resources;
 
 namespace Imlight.CoreLib.Game.Combat;
 
@@ -56,7 +58,6 @@ namespace Imlight.CoreLib.Game.Combat;
 /// </remarks>
 internal static class CombatEffectApplicator {
 
-    private const float DAMAGE_PERCENT_MAX = 2.45f; // todo: not correct. this should be a limit function
 
     /// <summary>
     /// Applies the specified spell effect to the targets, modifying their stats and applying damage or healing as necessary.
@@ -93,7 +94,7 @@ internal static class CombatEffectApplicator {
                 cinematicTime += ApplyHealOverTime(effect, charms, caster, targets, context);
                 break;
             case kSpellEffects.kStealHealth:
-                cinematicTime += ApplyStealHealthEffect(effect, charms, caster, targets);
+                cinematicTime += ApplyStealHealthEffect(effect, charms, caster, targets, context.CritMultiplier);
                 break;
             case kSpellEffects.kDamageNoCrit:
             case kSpellEffects.kDamagePerTotalPipPower:
@@ -101,6 +102,9 @@ internal static class CombatEffectApplicator {
             case kSpellEffects.kHealPercent:
             case kSpellEffects.kHealByWard:
                 cinematicTime += CombatScaledEffects.Apply(effect, charms, caster, targets, context);
+                break;
+            case kSpellEffects.kDelayCast:
+                CombatDelayedCasts.Delay(effect, caster, targets);
                 break;
             case kSpellEffects.kDispel:
             case kSpellEffects.kConfusion:
@@ -151,8 +155,11 @@ internal static class CombatEffectApplicator {
             case kSpellEffects.kModifyShadowPips:
                 CombatShadowPips.ApplyModifyShadowPips(effect, targets);
                 break;
+            case kSpellEffects.kModifySchoolPips:
+                ApplyModifySchoolPipsEffect(effect, targets);
+                break;
             case kSpellEffects.kMaxHealthDamage:
-                cinematicTime += ApplyMaxHealthDamageEffect(effect, targets);
+                cinematicTime += ApplyMaxHealthDamageEffect(effect, charms, caster, targets);
                 break;
             case kSpellEffects.kPacify:
             case kSpellEffects.kTaunt:
@@ -195,6 +202,56 @@ internal static class CombatEffectApplicator {
             case var _ when CombatOverTimeDurations.Handles(effect.m_effectType):
                 cinematicTime += CombatOverTimeDurations.Apply(effect, targets);
                 break;
+            case kSpellEffects.kMinionRankDamage:
+                ApplyMinionRankDamage(effect, targets);
+                break;
+            case kSpellEffects.kModifyPipRoundRate:
+                // Quicken and Impede: a pip round rate change on each target for the effect's rounds.
+                foreach (var target in targets.Where(x => x.IsAlive)) {
+                    target.AddPipRoundRate(effect.m_effectParam, Math.Max(1, effect.m_numRounds));
+                }
+
+                cinematicTime += targets.Count(x => x.IsAlive) * CombatHangingEffects.AddTime(effect, context);
+                break;
+            case kSpellEffects.kExitCombat:
+                foreach (var target in targets) {
+                    target.LeavesAtRoundEnd = true;
+                }
+
+                break;
+            case kSpellEffects.kAfterlife:
+                cinematicTime += CombatAfterlife.Apply(effect, targets, context);
+
+                break;
+            case kSpellEffects.kRemoveAura:
+                CombatAuras.Remove(targets);
+
+                break;
+            case kSpellEffects.kPolymorph:
+                CombatPolymorph.Apply(effect, targets, context);
+
+                break;
+            case kSpellEffects.kUnPolymorph:
+                foreach (var target in targets) {
+                    CombatPolymorph.End(target);
+                }
+
+                break;
+            case kSpellEffects.kAddCombatTriggerList:
+                foreach (var target in targets) {
+                    caster._duelActor.CombatResolver.Cheats.AddList(target, effect.m_sDamageType.ToString());
+                }
+
+                break;
+            case kSpellEffects.kRemoveCombatTriggerList:
+                foreach (var target in targets) {
+                    caster._duelActor.CombatResolver.Cheats.RemoveList(target, effect.m_sDamageType.ToString());
+                }
+
+                break;
+            case var _ when CombatShadow.Handles(effect.m_effectType):
+                CombatShadow.Apply(effect, caster, targets);
+                break;
             case var _ when CombatParticipantStates.Handles(effect.m_effectType):
                 cinematicTime += CombatParticipantStates.Apply(effect, targets);
                 break;
@@ -205,12 +262,32 @@ internal static class CombatEffectApplicator {
         return cinematicTime;
     }
 
+    /// <summary>
+    /// Damage the caster's charms, damage stats and globals never reach: only the target's wards, resist and a crit.
+    /// </summary>
+    internal static float ApplyUnboostedDamage(SpellEffect effect, CombatDuelSubCircle caster, CombatDuelSubCircle[] targets,
+                                               float critMultiplier) {
+        var cinematicTime = ApplyDamageEffect(effect, [], caster, targets, critMultiplier, casterBoosts: false);
+
+        return cinematicTime;
+    }
+
+    /// <summary>
+    /// Damage boosted whole by the caster, then split evenly over its targets before their wards and resist.
+    /// </summary>
+    internal static float ApplyDividedDamage(SpellEffect effect, SpellEffect[] charms, CombatDuelSubCircle caster,
+                                             CombatDuelSubCircle[] targets, float critMultiplier) {
+        var cinematicTime = ApplyDamageEffect(effect, charms, caster, targets, critMultiplier, divideBy: targets.Length);
+
+        return cinematicTime;
+    }
+
     private static float ApplyFlatDamageEffect(SpellEffect effect,
                                                SpellEffect[] charms,
                                                CombatDuelSubCircle caster,
                                                CombatDuelSubCircle[] targets,
                                                float critMultiplier = 1) {
-        var (cinematicTime, _) = ApplyDamageEffect(effect, charms, caster, targets, critMultiplier);
+        var cinematicTime = ApplyDamageEffect(effect, charms, caster, targets, critMultiplier);
 
         return cinematicTime;
     }
@@ -222,41 +299,28 @@ internal static class CombatEffectApplicator {
                                              CombatEffectContext context) {
         var damageFromCaster = effect.m_effectParam;
 
-        // Calculate damage increase from caster stats.
-        var damageFlatIncrease = GetFlatDamageIncrease(caster, effect.m_sDamageType);
-        var damagePercentIncrease = GetPercentDamageIncrease(caster, effect.m_sDamageType);
-        damagePercentIncrease = Math.Min(damagePercentIncrease, DAMAGE_PERCENT_MAX);
-        damageFromCaster = (int) Math.Floor(damageFromCaster * (1 + damagePercentIncrease) + damageFlatIncrease);
-
-        // Calculate damage changes from hanging effects.
-        damageFromCaster = CombatCharms.GetOutgoingDamageFromCharms(charms, damageFromCaster);
+        // Charms first, then the caster's damage stats through the duel's curve, as the client's passes go.
+        damageFromCaster = CombatCharms.GetOutgoingDamageFromCharms(charms, effect, damageFromCaster);
         damageFromCaster = CombatDamageModifiers.ApplyOutgoingFlat(charms, effect.m_sDamageType, damageFromCaster);
+        damageFromCaster = ApplyCasterDamageStats(caster, effect.m_sDamageType, damageFromCaster);
 
         // Calculate damage from current bubble
         var duel = caster._duelActor.Duel;
-        var bubbleDamageIncrease = GetGlobalEffectDamageModifier(duel, effect.m_sDamageType);
-        damageFromCaster = (int) Math.Floor(damageFromCaster * (1 + bubbleDamageIncrease));
+        damageFromCaster = ApplyGlobalDamage(duel, effect.m_sDamageType, damageFromCaster);
 
         foreach (var target in targets) {
-            var targetSpecificDamage = damageFromCaster;
+            // The target's wards and resist meet each tick (CombatHangingEffects.ApplyOverTimeTick), not the cast: the
+            // client hangs the boosted total as it is.
 
-            // Calculate damage reduction from target stats
-            var damageReductionFlat = GetFlatDamageReduction(target, effect.m_sDamageType);
-            var damageReductionPercent = GetPercentDamageReduction(target, effect.m_sDamageType);
-            var reducedDamage = (int) Math.Floor(targetSpecificDamage * (1 - damageReductionPercent) - damageReductionFlat);
-
-            // Ensure that damage isn't negative.
-            reducedDamage = Math.Max(reducedDamage, 0);
-
-            // The hanging copy holds the total; the first tick works out the per-round amount.
+            // The hanging copy holds the total (a crit multiplies it); the first tick works out the per-round amount.
             var effectClone = CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId);
-            effectClone.m_effectParam = reducedDamage;
+            effectClone.m_effectParam = CombatCriticals.ApplyToDamage(target, damageFromCaster, context.CritMultiplier);
             effectClone.m_numRounds = Math.Max(effect.m_numRounds, 1);
             effectClone.m_paramPerRound = 0;
             target._hangingEffects.Add(effectClone);
         }
 
-        return targets.Count(x => x.IsAlive) * CombatHangingEffects.HANGING_EFFECT_ADD_TIME;
+        return targets.Count(x => x.IsAlive) * CombatHangingEffects.AddTime(effect, context);
     }
 
     private static float ApplyHealOverTime(SpellEffect effect,
@@ -264,76 +328,72 @@ internal static class CombatEffectApplicator {
                                            CombatDuelSubCircle caster,
                                            CombatDuelSubCircle[] targets,
                                            CombatEffectContext context) {
-        var healFromCaster = effect.m_effectParam;
-
-        // Calculate heal increase from gear
-        var percentOutgoingHealIncrease = GetPercentOutgoingHealIncrease(caster);
-        healFromCaster = (int) Math.Ceiling(healFromCaster * (1 + percentOutgoingHealIncrease));
-
-        // Calculate heal increase/decrease from hanging effects on caster
-        healFromCaster = ApplyHealingCharms(charms, healFromCaster);
-
-        // Calculate heal increase from current bubble
-        var duel = caster._duelActor.Duel;
-        var bubbleHealIncrease = GetGlobalEffectHealingModifier(duel);
-        healFromCaster = (int) Math.Ceiling(healFromCaster * (1 + bubbleHealIncrease));
+        var healFromCaster = BoostOutgoingHeal(effect, charms, caster, effect.m_effectParam);
 
         foreach (var target in targets) {
-            // Calculate heal increase from target stats
-            var percentIncomingHealIncrease = GetPercentIncomingHealIncrease(target);
-            var healPerTarget = (int) Math.Ceiling(healFromCaster * (1 + percentIncomingHealIncrease));
-
-            // The hanging copy holds the total; the first tick works out the per-round amount.
+            // The client hangs the boosted total; the target's heal wards meet each tick, its heal bonus never does. The
+            // hanging copy holds the total (a crit multiplies it); the first tick works out the per-round amount.
             var effectClone = CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId);
-            effectClone.m_effectParam = healPerTarget;
+            effectClone.m_effectParam = CombatCriticals.Apply(healFromCaster, context.CritMultiplier);
             effectClone.m_numRounds = Math.Max(effect.m_numRounds, 1);
             effectClone.m_paramPerRound = 0;
             target._hangingEffects.Add(effectClone);
         }
 
-        return targets.Count(x => x.IsAlive) * CombatHangingEffects.HANGING_EFFECT_ADD_TIME;
+        return targets.Count(x => x.IsAlive) * CombatHangingEffects.AddTime(effect, context);
     }
 
     private static float ApplyStealHealthEffect(SpellEffect effect,
                                                 SpellEffect[] charms,
                                                 CombatDuelSubCircle caster,
-                                                CombatDuelSubCircle[] targets) {
-        var (cinematicTime, damageDealt) = ApplyDamageEffect(effect, charms, caster, targets);
-        var casterHealTotal = (int) Math.Floor(damageDealt * effect.m_healModifier);
-        DoHealToTarget(caster, casterHealTotal);
+                                                CombatDuelSubCircle[] targets,
+                                                float critMultiplier) {
+        // The client's ProcessStealHealth, per target: the damage dealt to it times the heal modifier, truncated, straight
+        // to the caster's health (no heal wards or bonus). The duel's m_stealHealthCap rule holds each to half the target's
+        // health after the hit, truncated.
+        var capped = caster._duelActor.Duel.m_duelModifier?.m_stealHealthCap == true;
+
+        var cinematicTime = ApplyDamageEffect(effect, charms, caster, targets, critMultiplier, (target, dealt) => {
+            var heal = (int) ((float) dealt * effect.m_healModifier);
+            if (capped) {
+                heal = Math.Min(heal, (int) (target.ParticipantGameStats.m_currentHitpoints * 0.5));
+            }
+
+            caster.HealParticipant(heal);
+        });
 
         return cinematicTime;
     }
 
-    private static (float cinematicTime, int damageDealt) ApplyDamageEffect(SpellEffect effect,
+    private static float ApplyDamageEffect(SpellEffect effect,
                                                                             SpellEffect[] charms,
                                                                             CombatDuelSubCircle caster,
                                                                             CombatDuelSubCircle[] targets,
-                                                                            float critMultiplier = 1) {
+                                                                            float critMultiplier = 1,
+                                                                            Action<CombatDuelSubCircle, int> onHit = null,
+                                                                            bool casterBoosts = true,
+                                                                            int divideBy = 1,
+                                                                            bool maxHealthPercent = false) {
         int damageFromCaster = effect.m_effectParam;
         var cinematicTime = 0.0f;
 
-        // Calculate damage increase from caster stats.
-        var damageFlatIncrease = GetFlatDamageIncrease(caster, effect.m_sDamageType);
-        var damagePercentIncrease = 1 + GetPercentDamageIncrease(caster, effect.m_sDamageType);
-        damageFromCaster = (int) Math.Floor((damageFromCaster * damagePercentIncrease) + damageFlatIncrease);
+        // Charms first, then the caster's damage stats through the duel's curve, as the client's passes go.
+        if (casterBoosts) {
+            damageFromCaster = CombatCharms.GetOutgoingDamageFromCharms(charms, effect, damageFromCaster);
+            damageFromCaster = CombatDamageModifiers.ApplyOutgoingFlat(charms, effect.m_sDamageType, damageFromCaster);
+            damageFromCaster = ApplyCasterDamageStats(caster, effect.m_sDamageType, damageFromCaster);
+            damageFromCaster = ApplyGlobalDamage(caster._duelActor.Duel, effect.m_sDamageType, damageFromCaster);
+        }
 
-        // Calculate damage changes from hanging effects.
-        damageFromCaster = CombatCharms.GetOutgoingDamageFromCharms(charms, damageFromCaster);
-        damageFromCaster = CombatDamageModifiers.ApplyOutgoingFlat(charms, effect.m_sDamageType, damageFromCaster);
+        // A divided hit splits the boosted amount over its targets, in whole numbers (the client's preparation of it).
+        if (divideBy > 1) {
+            damageFromCaster /= divideBy;
+        }
+
         var outgoingArmorPiercing = CombatDamageModifiers.GetOutgoingArmorPiercing(charms, effect);
         var outgoingSchool = CombatDamageModifiers.GetOutgoingSchool(charms, effect.m_sDamageType);
 
-        var duel = caster._duelActor.Duel;
-        var bubbleDamageIncrease = GetGlobalEffectDamageModifier(duel, effect.m_sDamageType);
-        damageFromCaster = (int) Math.Floor(damageFromCaster * (1 + bubbleDamageIncrease));
-
-        // A landed critical multiplies the fully-boosted outgoing damage by a variable factor;
-        // wards and resist still reduce it.
-        damageFromCaster = (int) Math.Floor(damageFromCaster * critMultiplier);
-
         // Apply damage to each target
-        var damageDealt = 0;
         foreach (var target in targets) {
             var damage = damageFromCaster;
 
@@ -341,16 +401,27 @@ internal static class CombatEffectApplicator {
             var wards = CombatWards.FindAppliedWards(target, effect);
             wards = CombatWards.GetWardsBySchool([.. wards], outgoingSchool, out var finalSchool);
             var armorPiercing = CombatDamageModifiers.PierceWards(wards, outgoingArmorPiercing);
-            cinematicTime += wards.Count * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
             damage = CombatWards.GetIncomingDamageFromWards(wards, damage);
             damage = CombatDamageModifiers.ApplyIncomingCaps(wards, damage);
 
-            damageDealt += DoDamageToTarget(target, damage, finalSchool, armorPiercing);
+            int dealt;
+            if (maxHealthPercent) {
+                var percent = Math.Min(ApplyTargetResist(target, finalSchool, damage, armorPiercing), 100);
+                dealt = target.PercentOfMaxHealth(percent);
+                target.DamageParticipant(dealt);
+            }
+            else {
+                dealt = DoDamageToTarget(target, damage, finalSchool, armorPiercing, critMultiplier);
+            }
 
-            CombatWards.RemoveSpentWards(target, wards);
+            onHit?.Invoke(target, dealt);
+            caster._duelActor.CombatResolver.Cheats.NoteHit(target, finalSchool);
+
+            // Each ward the hit used up burns after the act.
+            cinematicTime += CombatWards.RemoveSpentWards(target, wards) * CombatHangingEffects.BurnTime;
         }
 
-        return (cinematicTime, damageDealt);
+        return cinematicTime;
     }
 
     private static void ApplyFlatHealEffect(SpellEffect effect,
@@ -358,27 +429,26 @@ internal static class CombatEffectApplicator {
                                             CombatDuelSubCircle caster,
                                             CombatDuelSubCircle[] targets,
                                             float critMultiplier = 1) {
-        int healFromCaster = effect.m_effectParam;
+        var healFromCaster = BoostOutgoingHeal(effect, charms, caster, effect.m_effectParam);
 
-        // Calculate heal increase from gear
-        var percentOutgoingHealIncrease = GetPercentOutgoingHealIncrease(caster);
-        healFromCaster = (int) Math.Ceiling(healFromCaster * (1 + percentOutgoingHealIncrease));
-
-        // Calculate heal increase/decrease from hanging effects on caster
-        healFromCaster = ApplyHealingCharms(charms, healFromCaster);
-
-        // Calculate heal increase from current bubble
-        var duel = caster._duelActor.Duel;
-        var bubbleHealIncrease = GetGlobalEffectHealingModifier(duel);
-        healFromCaster = (int) Math.Ceiling(healFromCaster * (1 + bubbleHealIncrease));
-
-        // A landed critical doubles the fully-boosted outgoing heal; incoming heal boosts still apply.
-        healFromCaster = (int) Math.Ceiling(healFromCaster * critMultiplier);
-
-        // Apply heal to each target
         foreach (var target in targets) {
-            _ = DoHealToTarget(target, healFromCaster);
+            _ = DoHealToTarget(target, healFromCaster, effect.m_sDamageType, critMultiplier: critMultiplier);
         }
+    }
+
+    /// <summary>
+    /// A heal's caster-side passes, as the client's: charms (CombatCharms.ScaleByPercent), the caster's heal bonus for the
+    /// heal's school and all schools, then each healing global of its school or all schools.
+    /// </summary>
+    private static int BoostOutgoingHeal(SpellEffect effect, SpellEffect[] charms, CombatDuelSubCircle caster, int heal) {
+        heal = ApplyHealingCharms(charms, effect, heal);
+        heal = CombatCharms.ScaleByPercent(heal, GetPercentOutgoingHealIncrease(caster, effect.m_sDamageType));
+        foreach (var global in GetCurrentGlobalEffects(caster._duelActor.Duel).Where(x => x.m_effectType == kSpellEffects.kModifyOutgoingHeal
+                                                                                  && (x.m_sDamageType == effect.m_sDamageType || x.m_sDamageType == "All"))) {
+            heal = CombatCharms.ScaleByPercent(heal, global.m_effectParam / 100.0f);
+        }
+
+        return heal;
     }
 
     private static void ApplyAddSpellEffect(SpellEffect effect, CombatDuelSubCircle[] targets) {
@@ -400,7 +470,7 @@ internal static class CombatEffectApplicator {
 
         foreach (var target in targets) {
             var removed = TakeFor(effect, target, kinds);
-            cinematicTime += removed.Count * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+            cinematicTime += removed.Count * CombatHangingEffects.BurnTime;
         }
 
         return cinematicTime;
@@ -424,7 +494,7 @@ internal static class CombatEffectApplicator {
             // Both sets are taken before either is added, so nothing moves twice.
             target._hangingEffects.AddRange(fromCaster);
             caster._hangingEffects.AddRange(fromTarget);
-            cinematicTime += (fromTarget.Count + fromCaster.Count) * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+            cinematicTime += (fromTarget.Count + fromCaster.Count) * CombatHangingEffects.BurnTime;
         }
 
         return cinematicTime;
@@ -452,9 +522,9 @@ internal static class CombatEffectApplicator {
                 continue;
             }
 
-            // todo: the client's tick flag and ward-pass argument are unread, so a ward treating a detonation differently from a tick is unconfirmed.
+            // A detonation plays as a tick (the client's tick routine): its wards pass as on any hit.
             var amount = (int) (CombatHangingEffects.GetRemainingOverTime(overTime) * effect.m_healModifier);
-            cinematicTime += CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME + CombatHangingEffects.ApplyOverTimeTick(target, overTime, amount);
+            cinematicTime += CombatHangingEffects.ApplyOverTimeTick(target, overTime, amount);
         }
 
         return cinematicTime;
@@ -477,21 +547,36 @@ internal static class CombatEffectApplicator {
             target._hangingEffects.Add(hangingCopy);
         }
 
-        return targets.Count(x => x.IsAlive) * CombatHangingEffects.HANGING_EFFECT_ADD_TIME;
+        return targets.Count(x => x.IsAlive) * CombatHangingEffects.AddTime(effect, context);
     }
 
-    private static float ApplyMaxHealthDamageEffect(SpellEffect effect, CombatDuelSubCircle[] targets) {
-        // Deals a percentage of the target's maximum health; m_effectParam is the percent.
-        var cinematicTime = 0.0f;
-        foreach (var target in targets) {
-            if (!target.IsAlive) {
+    /// <summary>
+    /// The client's ProcessMinionRankDamage: each minion target loses m_effectParam ranks of its health, a rank being its
+    /// starting health over its template's level (NPCBehaviorTemplate.m_nLevel), rounded up; anything but a living minion
+    /// is passed over.
+    /// </summary>
+    private static void ApplyMinionRankDamage(SpellEffect effect, CombatDuelSubCircle[] targets) {
+        foreach (var target in targets.Where(x => x.IsSummonedMinion && x.IsAlive && x.CombatParticipant is not null)) {
+            var level = (CoreObjectFactory.GetCoreTemplate(target.ParticipantObject.m_templateID) as GameObjectTemplate)?
+                .m_behaviors?.OfType<NPCBehaviorTemplate>().FirstOrDefault()?.m_nLevel ?? 0;
+            if (level <= 0) {
                 continue;
             }
 
-            var maxHealth = target.ParticipantGameStats.m_baseHitpoints;
-            var damage = (int) Math.Floor(maxHealth * (effect.m_effectParam / 100.0f));
+            var damage = (int) Math.Ceiling(effect.m_effectParam * ((double) target.CombatParticipant.m_minionStartingHealth / level));
             target.DamageParticipant(damage);
         }
+    }
+
+    /// <summary>
+    /// The client's ProcessDamage for kMaxHealthDamage: the effect's amount is a percent of the target's maximum health, and
+    /// it meets the caster's charms, damage stats and globals and the target's wards and resist as a damage amount does
+    /// (the client's damage passes take the type); then, capped at 100, it is that share of the target's maximum health,
+    /// truncated. It never crits.
+    /// </summary>
+    private static float ApplyMaxHealthDamageEffect(SpellEffect effect, SpellEffect[] charms, CombatDuelSubCircle caster,
+                                                    CombatDuelSubCircle[] targets) {
+        var cinematicTime = ApplyDamageEffect(effect, charms, caster, targets, maxHealthPercent: true);
 
         return cinematicTime;
     }
@@ -513,6 +598,27 @@ internal static class CombatEffectApplicator {
             else {
                 pipCount.m_genericPips = (byte) Math.Max(genericPips + effect.m_effectParam, 0);
             }
+        }
+    }
+
+    private static void ApplyModifySchoolPipsEffect(SpellEffect effect, CombatDuelSubCircle[] targets) {
+        // Adds or removes pips of the effect's school (signed m_effectParam); "All" is the target's archmastery school. Gains
+        // respect the seven-pip cap, which school pips count toward; losses clamp at zero.
+        foreach (var target in targets) {
+            if (!target.IsAlive || target.CombatParticipant?.m_pipCount is not { } pips) {
+                continue;
+            }
+
+            var school = effect.m_sDamageType.ToString() == "All" ? target.CombatParticipant.m_archmasterySchool : StringHash.Compute(effect.m_sDamageType);
+            var index = CombatPipPayment.SchoolIndexOf(school);
+            if (index >= CombatPipPayment.SCHOOL_PIP_SCHOOL_COUNT) {
+                continue;
+            }
+
+            var current = CombatPipPayment.GetSchoolPips(pips, index);
+            var room = CombatDuelSubCircle.MAX_PIP_COUNT - CombatPipPayment.TotalPips(pips);
+            var change = effect.m_effectParam >= 0 ? Math.Min(effect.m_effectParam, Math.Max(room, 0)) : Math.Max(effect.m_effectParam, -current);
+            CombatPipPayment.SetSchoolPips(pips, index, (byte) (current + change));
         }
     }
 
@@ -580,7 +686,7 @@ internal static class CombatEffectApplicator {
             var spellBlock = target._hangingEffects.FirstOrDefault(x => x.m_effectType == kSpellEffects.kStunBlock);
             if (spellBlock is not null) {
                 target._hangingEffects.Remove(spellBlock);
-                cinematicTime += CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+                cinematicTime += CombatHangingEffects.ActivateTime;
                 LogStunAttempt(caster, target, stunResistRoll, resist, "blocked");
 
                 continue;
@@ -657,7 +763,7 @@ internal static class CombatEffectApplicator {
             }
         }
 
-        return targets.Count(x => x.IsAlive) * blockCount * CombatHangingEffects.HANGING_EFFECT_ADD_TIME;
+        return targets.Count(x => x.IsAlive) * blockCount * CombatHangingEffects.AddTime(effect, context);
     }
 
     private static void LogStunAttempt(CombatDuelSubCircle caster,
@@ -670,9 +776,10 @@ internal static class CombatEffectApplicator {
     }
 
     private static float ApplyGlobalEffect(SpellEffect spellEffect, Duel duel, CombatEffectContext context) {
-        // todo: some globals are wrappers with two effects; unknown whether the client expects the wrapper or one child stored, and which m_effectChosen it sends.
-        // todo: a damage spell that also sets a global carries m_numRounds 3 on the global effect; its meaning is unknown and it is ignored.
-        // todo: recasting a global already in play currently replaces it with the new instance; unconfirmed against the client.
+        // As the client's resolver: one global slot holding the effect as cast (a wrapper stays whole, its children read as
+        // the global's); a new global replaces the one in play, which is reported removed. The client reads a global's
+        // m_numRounds only to grow it by m_paramPerRound each round, which no spell's global has, so the rounds some carry
+        // (the Spider spells' 3) do nothing.
         var replacesGlobal = duel.m_duelModifier.m_battlefieldEffects.Count > 0;
         duel.m_duelModifier.m_battlefieldEffects.Clear();
         duel.m_duelModifier.m_battlefieldEffects.Add(spellEffect);
@@ -680,39 +787,63 @@ internal static class CombatEffectApplicator {
         return SpellCinematics.GetGlobalEffectTime(SpellFactory.GetBaseSpellName(context.SpellTemplateId), replacesGlobal);
     }
 
-    private static int ApplyHealingCharms(SpellEffect[] charms, int heal) {
+    /// <summary>
+    /// The caster's heal charms on a heal, as the client's: a percent charm scales it (CombatCharms.ScaleByPercent), a flat
+    /// charm adds its amount (in single precision, truncated, within +-1,000,000).
+    /// </summary>
+    internal static int ApplyHealingCharms(SpellEffect[] charms, SpellEffect effect, int heal) {
         foreach (var charm in charms) {
-            if (CombatDamageModifiers.IsOutgoingModifier(charm.m_effectType)) {
+            if (CombatDamageModifiers.IsOutgoingModifier(charm.m_effectType) || !CombatCharms.Applies(charm, effect)) {
                 continue;
             }
 
-            var healChange = charm.m_effectParam / 100.0f;
-            heal = (int) Math.Floor(heal * (1 + healChange));
+            heal = charm.m_effectType == kSpellEffects.kModifyOutgoingHealFlat
+                ? Math.Clamp((int) (Math.Clamp(heal, -1_000_000, 1_000_000) + (float) charm.m_effectParam), -1_000_000, 1_000_000)
+                : CombatCharms.ScaleByPercent(heal, charm.m_effectParam / 100.0f);
         }
 
         return heal;
     }
 
-    private static int DoDamageToTarget(CombatDuelSubCircle target, int damage, string damageType, int armorPiercing = 0) {
-        // Calculate damage reduction from target stats
-        var damageReductionFlat = GetFlatDamageReduction(target, damageType);
-        var damageReductionPercent = CombatDamageModifiers.PierceResist(GetPercentDamageReduction(target, damageType), armorPiercing);
-        var reducedDamage = (int) Math.Floor(damage * (1 - damageReductionPercent) - damageReductionFlat);
-
-        // Ensure that damage isn't negative.
-        reducedDamage = Math.Max(reducedDamage, 0);
+    private static int DoDamageToTarget(CombatDuelSubCircle target, int damage, string damageType, int armorPiercing = 0,
+                                        float critMultiplier = 1) {
+        // The target's resist, then a landed critical, last of the hit's passes as in the client (ProcessCriticalHitEffect).
+        var reducedDamage = ApplyTargetResist(target, damageType, damage, armorPiercing);
+        reducedDamage = CombatCriticals.ApplyToDamage(target, reducedDamage, critMultiplier);
 
         target.DamageParticipant(reducedDamage);
 
         return reducedDamage;
     }
 
-    private static int DoHealToTarget(CombatDuelSubCircle target, int heal) {
-        var percentIncomingHealIncrease = GetPercentIncomingHealIncrease(target);
-        heal = (int) Math.Ceiling(heal * (1 + percentIncomingHealIncrease));
+    /// <summary>
+    /// The target's resist on a hit, through the duel's curve (CombatStatCurve), its armor piercing first.
+    /// </summary>
+    internal static int ApplyTargetResist(CombatDuelSubCircle target, string damageType, int damage, int armorPiercing) {
+        var multiplier = CombatStatCurve.ResistMultiplier(target._duelActor.Duel, GetPercentDamageReduction(target, damageType),
+            armorPiercing);
+
+        return CombatStatCurve.ApplyResist(damage, multiplier, GetFlatDamageReduction(target, damageType));
+    }
+
+    /// <summary>
+    /// A heal's target-side passes, as the client's: the target's heal wards (CombatWards.ApplyIncomingHealWards), its
+    /// incoming heal bonus for the heal's school and all schools, then a landed critical.
+    /// </summary>
+    private static int DoHealToTarget(CombatDuelSubCircle target, int heal, string school = "All", float critMultiplier = 1) {
+        heal = CombatWards.ApplyIncomingHealWards(target, heal, school);
+        heal = CombatCharms.ScaleByPercent(heal, GetPercentIncomingHealIncrease(target, school));
+        heal = CombatCriticals.Apply(heal, critMultiplier);
+
         target.HealParticipant(heal);
 
         return heal;
+    }
+
+    private static int ApplyCasterDamageStats(CombatDuelSubCircle caster, string damageType, int damage) {
+        var multiplier = CombatStatCurve.DamageMultiplier(caster._duelActor.Duel, GetPercentDamageIncrease(caster, damageType));
+
+        return CombatStatCurve.ApplyDamageStats(damage, multiplier, GetFlatDamageIncrease(caster, damageType));
     }
 
     private static float GetFlatDamageIncrease(CombatDuelSubCircle caster, string damageType) {
@@ -724,9 +855,8 @@ internal static class CombatEffectApplicator {
     private static float GetPercentDamageIncrease(CombatDuelSubCircle caster, string damageType) {
         var damagePercentIncrease = caster.GetStatBySchool(caster.ParticipantGameStats.m_dmgBonusPercent, damageType);
         damagePercentIncrease += caster.ParticipantGameStats.m_dmgBonusPercentAll;
-        damagePercentIncrease = Math.Min(damagePercentIncrease, DAMAGE_PERCENT_MAX);
 
-        return damagePercentIncrease;;
+        return damagePercentIncrease;
     }
 
     private static float GetFlatDamageReduction(CombatDuelSubCircle target, string damageType) {
@@ -741,12 +871,12 @@ internal static class CombatEffectApplicator {
         return damageReductionPercent + target.ParticipantGameStats.m_dmgReducePercentAll;
     }
 
-    private static float GetPercentOutgoingHealIncrease(CombatDuelSubCircle caster) {
-        return caster.ParticipantGameStats.m_healBonusPercentAll;;
-    }
+    private static float GetPercentOutgoingHealIncrease(CombatDuelSubCircle caster, string school)
+        => caster.GetStatBySchool(caster.ParticipantGameStats.m_healBonusPercent, school) + caster.ParticipantGameStats.m_healBonusPercentAll;
 
-    private static float GetPercentIncomingHealIncrease(CombatDuelSubCircle target) 
-        => target.ParticipantGameStats.m_healIncBonusPercentAll;
+    private static float GetPercentIncomingHealIncrease(CombatDuelSubCircle target, string school)
+        => target.GetStatBySchool(target.ParticipantGameStats.m_healIncBonusPercent, school)
+         + target.ParticipantGameStats.m_healIncBonusPercentAll;
 
     internal static IEnumerable<SpellEffect> GetCurrentGlobalEffects(Duel duel) {
         foreach (var effect in duel.m_duelModifier.m_battlefieldEffects) {
@@ -769,27 +899,17 @@ internal static class CombatEffectApplicator {
         }
     }
 
-    private static float GetGlobalEffectDamageModifier(Duel duel, string damageType) {
-        var schoolBubble = GetCurrentGlobalEffects(duel)
-            .FirstOrDefault(x => x.m_effectType == kSpellEffects.kModifyOutgoingDamage
-                              && x.m_sDamageType == damageType);
-
-        if (schoolBubble is not null) {
-            return schoolBubble.m_effectParam / 100.0f;
+    /// <summary>
+    /// The global effects on a hit, as the client plays them: each outgoing damage global of the hit's school or of all
+    /// schools, in turn, as a charm (CombatCharms.ScaleByPercent), after the caster's gear.
+    /// </summary>
+    private static int ApplyGlobalDamage(Duel duel, string damageType, int damage) {
+        foreach (var global in GetCurrentGlobalEffects(duel).Where(x => x.m_effectType == kSpellEffects.kModifyOutgoingDamage
+                                                                    && (x.m_sDamageType == damageType || x.m_sDamageType == "All"))) {
+            damage = CombatCharms.ScaleByPercent(damage, global.m_effectParam / 100.0f);
         }
 
-        return 0.0f;
-    }
-
-    private static float GetGlobalEffectHealingModifier(Duel duel) {
-        var healBubble = GetCurrentGlobalEffects(duel)
-            .FirstOrDefault(x => x.m_effectType == kSpellEffects.kModifyOutgoingHeal);
-
-        if (healBubble is not null) {
-            return healBubble.m_effectParam / 100.0f;
-        }
-
-        return 0.0f;
+        return damage;
     }
 
 }

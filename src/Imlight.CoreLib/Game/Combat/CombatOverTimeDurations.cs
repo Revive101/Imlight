@@ -36,11 +36,12 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
 using Imcodec.ObjectProperty.TypeCache;
+using Imlight.CoreLib.Game.Spells;
 
 namespace Imlight.CoreLib.Game.Combat;
 
@@ -81,7 +82,7 @@ internal static class CombatOverTimeDurations {
             changed += ChangeTicks(target, effect.m_disposition, tickChange, limit);
         }
 
-        return changed * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+        return changed * SpellCinematics.GetRoundsModifiedTime();
     }
 
     private static int ChangeTicks(CombatDuelSubCircle target, kHangingDisposition disposition, int tickChange, int limit) {
@@ -109,12 +110,9 @@ internal static class CombatOverTimeDurations {
     }
 
     private static void MoveToTickLayout(SpellEffect overTime) {
-        if (overTime.m_paramPerRound != 0 || overTime.m_numRounds == 0) {
-            return;
+        if (overTime.m_numRounds != 0) {
+            CombatHangingEffects.MoveToTickLayout(overTime);
         }
-
-        overTime.m_paramPerRound = (int) (overTime.m_effectParam / (float) overTime.m_numRounds);
-        overTime.m_effectParam = Math.Max(overTime.m_numRounds, 1);
     }
 
 }

@@ -39,7 +39,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -97,7 +97,7 @@ internal static class CombatDamageModifiers {
             target._hangingEffects.Add(CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId));
         }
 
-        return targets.Count(x => x.IsAlive) * CombatHangingEffects.HANGING_EFFECT_ADD_TIME;
+        return targets.Count(x => x.IsAlive) * CombatHangingEffects.AddTime(effect, context);
     }
 
     /// <summary>
@@ -237,20 +237,6 @@ internal static class CombatDamageModifiers {
         }
 
         return damage;
-    }
-
-    /// <summary>
-    /// Lowers a target's resist by the armor piercing a hit has left after the wards.
-    /// </summary>
-    /// <param name="reducePercent">The target's resist as a fraction.</param>
-    /// <param name="armorPiercing">The hit's armor piercing in percent points.</param>
-    /// <returns>The resist the hit meets.</returns>
-    internal static float PierceResist(float reducePercent, int armorPiercing) {
-        if (reducePercent <= 0 || armorPiercing <= 0) {
-            return reducePercent;
-        }
-
-        return Math.Max(reducePercent - armorPiercing / 100.0f, 0);
     }
 
     private static IEnumerable<SpellEffect> Matching(SpellEffect[] charms, kSpellEffects effectType, string school)

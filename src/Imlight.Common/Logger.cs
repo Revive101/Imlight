@@ -179,6 +179,11 @@ public class Logger {
         WriteLog(callingClass, callingMethod, lineNumber, LogEventLevel.Fatal, message, args ?? Array.Empty<object>());
     }
 
+    /// <summary>
+    /// True when Debug lines are written: for a Debug line whose details are costly to work out.
+    /// </summary>
+    public static bool IsDebugEnabled => Log.IsEnabled(LogEventLevel.Debug);
+
     private static void WriteLog(string callingClass,
                                  string callingMethod,
                                  int lineNumber,

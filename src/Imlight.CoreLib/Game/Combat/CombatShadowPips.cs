@@ -34,12 +34,12 @@
  * gives the threshold type and factors. The client only reads the team
  * thresholds, so the team the threshold aggregates over is our reading.
  *
- * TODO:
- * - Is the team threshold taken over the participant's own team or the opposing team?
+ * Each team's threshold is worked out over that team's own members; a participant's gauge uses the opposing team's
+ * (the client's Duel::UpdateShadowPips: team 0 reads m_shadowPipThresholdTeam1, team 1 m_shadowPipThresholdTeam0).
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -70,10 +70,13 @@ internal static class CombatShadowPips {
         var duel = duelActor.Duel;
         UpdateDuelShadowSettings(duelActor);
 
+        // As the client's Duel::UpdateShadowPips: a participant's gauge is held to the opposing team's threshold (its
+        // shadow ratings: "relative to your enemy's"), by the side it started on even while mind controlled (the client
+        // reads the team, or the original team while controlled; a creature's m_originalTeam is 0, so OccupiedTeam).
         var participant = circle.CombatParticipant;
-        var threshold = participant.m_originalTeam == (int) CombatTeam.Monster
-            ? duel.m_shadowPipThresholdTeam1
-            : duel.m_shadowPipThresholdTeam0;
+        var threshold = circle.OccupiedTeam == CombatTeam.Monster
+            ? duel.m_shadowPipThresholdTeam0
+            : duel.m_shadowPipThresholdTeam1;
         if (threshold <= 0 || SkipsFirstRoundRoll(duel, participant)) {
             participant.m_roundsSinceShadowPip++;
 
@@ -193,17 +196,22 @@ internal static class CombatShadowPips {
             .ToArray();
         duel.m_defaultShadowPipRating = GetDefaultShadowPipRating(shadowCircles);
 
+        // Each team's threshold is over all its members (an unrated creature with the default rating), so a team with no
+        // shadow magic of its own still sets the threshold its opponents' gauges fill against.
+        var members = duelActor.ActiveSubCircles
+            .Where(x => x.AddedToDuel && x.IsAlive && x.ParticipantGameStats is not null && x.CombatParticipant is not null)
+            .ToArray();
         var thresholdType = sigil?.m_shadowThresholdType ?? kShadow_Threshold_Type.SHADOW_THRESHOLD_MAX;
-        duel.m_shadowPipThresholdTeam0 = GetTeamThreshold(shadowCircles, CombatTeam.Player, thresholdType, duel);
-        duel.m_shadowPipThresholdTeam1 = GetTeamThreshold(shadowCircles, CombatTeam.Monster, thresholdType, duel);
+        duel.m_shadowPipThresholdTeam0 = GetTeamThreshold(members, CombatTeam.Player, thresholdType, duel);
+        duel.m_shadowPipThresholdTeam1 = GetTeamThreshold(members, CombatTeam.Monster, thresholdType, duel);
     }
 
-    private static float GetTeamThreshold(CombatDuelSubCircle[] shadowCircles,
+    private static float GetTeamThreshold(CombatDuelSubCircle[] members,
                                           CombatTeam team,
                                           kShadow_Threshold_Type thresholdType,
                                           Duel duel) {
-        var ratings = shadowCircles
-            .Where(x => x.CombatParticipant.m_originalTeam == (int) team)
+        var ratings = members
+            .Where(x => x.OccupiedTeam == team)
             .Select(x => GetRating(x.ParticipantGameStats, duel.m_defaultShadowPipRating))
             .ToArray();
         if (ratings.Length == 0) {

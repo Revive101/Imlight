@@ -56,10 +56,13 @@ public static class SpiralDB {
         = new(StringComparer.OrdinalIgnoreCase);
     private static ConcurrentDictionary<string, DropTable> s_dropTables
         = new(StringComparer.OrdinalIgnoreCase);
+    private static ConcurrentDictionary<string, CombatTriggerList> s_combatTriggerLists
+        = new(StringComparer.OrdinalIgnoreCase);
     private static GlobalRegistryModel s_globalRegistry = new();
     private static ConcurrentDictionary<ulong, NPCInventory> s_npcInventories = new();
     private static ConcurrentDictionary<ulong, NPCSpellInventory> s_npcSpellInventories = new();
     private static ConcurrentDictionary<ulong, NpcDropTable> s_npcDropTables = new();
+    private static ConcurrentDictionary<(ulong, string), NpcDropTable> s_worldNpcDropTables = new();
     private static List<QuestTemplate> s_questTemplates = [];
     private static ConcurrentDictionary<string, QuestTemplate> s_questTemplatesByName
         = new(StringComparer.OrdinalIgnoreCase);
@@ -148,10 +151,12 @@ public static class SpiralDB {
             // Build into temporary containers so a parse failure leaves old data intact.
             var spellbooks = new ConcurrentDictionary<string, CreatureSpellbook>(StringComparer.OrdinalIgnoreCase);
             var dropTables = new ConcurrentDictionary<string, DropTable>(StringComparer.OrdinalIgnoreCase);
+            var combatTriggerLists = new ConcurrentDictionary<string, CombatTriggerList>(StringComparer.OrdinalIgnoreCase);
             var globalRegistry = new GlobalRegistryModel();
             var npcInventories = new ConcurrentDictionary<ulong, NPCInventory>();
             var npcSpellInventories = new ConcurrentDictionary<ulong, NPCSpellInventory>();
             var npcDropTables = new ConcurrentDictionary<ulong, NpcDropTable>();
+            var worldNpcDropTables = new ConcurrentDictionary<(ulong, string), NpcDropTable>();
             var questTemplatesBag = new ConcurrentBag<QuestTemplate>();
             var questTemplatesByName = new ConcurrentDictionary<string, QuestTemplate>(StringComparer.OrdinalIgnoreCase);
             var zoneData = new ConcurrentDictionary<string, WizardZoneData>(StringComparer.OrdinalIgnoreCase);
@@ -166,10 +171,11 @@ public static class SpiralDB {
             Parallel.Invoke(
                 () => Interlocked.Add(ref filesLoaded, LoadCreatureSpellbooks(basePath, spellbooks)),
                 () => Interlocked.Add(ref filesLoaded, LoadDropTables(basePath, dropTables)),
+                () => Interlocked.Add(ref filesLoaded, LoadCombatTriggerLists(basePath, combatTriggerLists)),
                 () => Interlocked.Add(ref filesLoaded, LoadGlobalRegistry(basePath, globalRegistry)),
                 () => Interlocked.Add(ref filesLoaded, LoadNpcInventories(basePath, npcInventories)),
                 () => Interlocked.Add(ref filesLoaded, LoadNpcSpellInventories(basePath, npcSpellInventories)),
-                () => Interlocked.Add(ref filesLoaded, LoadNpcDropTables(basePath, npcDropTables)),
+                () => Interlocked.Add(ref filesLoaded, LoadNpcDropTables(basePath, npcDropTables, worldNpcDropTables)),
                 () => Interlocked.Add(ref filesLoaded, LoadTreasureCardInventories(basePath, treasureCardInventories)),
                 () => Interlocked.Add(ref filesLoaded, LoadNpcSeamstresses(basePath, npcSeamstresses)),
                 () => Interlocked.Add(ref filesLoaded, LoadNpcBanks(basePath, npcBanks)),
@@ -183,10 +189,12 @@ public static class SpiralDB {
             // Atomically swap.
             s_creatureSpellbooks = spellbooks;
             s_dropTables = dropTables;
+            s_combatTriggerLists = combatTriggerLists;
             s_globalRegistry = globalRegistry;
             s_npcInventories = npcInventories;
             s_npcSpellInventories = npcSpellInventories;
             s_npcDropTables = npcDropTables;
+            s_worldNpcDropTables = worldNpcDropTables;
             s_questTemplates = [.. questTemplatesBag];
             s_questTemplatesByName = questTemplatesByName;
             s_zoneData = zoneData;
@@ -199,7 +207,7 @@ public static class SpiralDB {
             Logger.Information(
                 "SpiralDB loaded {Files} files: {Spellbooks} spellbooks, {DropTables} drop tables, {NpcInventories} NPC inventories, " +
                 "{NpcSpellInventories} NPC spell inventories, {NpcDropTables} NPC drop tables, {TreasureCardInventories} treasure card inventories, " +
-                "{QuestTemplates} quest templates, {ZoneData} zone data entries, {Seamstresses} seamstress NPCs, {Badges} badge definitions, {PlayerStatues} player statues, {BankNpcs} bank NPCs.",
+                "{QuestTemplates} quest templates, {ZoneData} zone data entries, {Seamstresses} seamstress NPCs, {Badges} badge definitions, {PlayerStatues} player statues, {BankNpcs} bank NPCs, {CombatTriggerLists} combat trigger lists.",
                 Logger.Args(
                     filesLoaded,
                     s_creatureSpellbooks.Count,
@@ -213,7 +221,8 @@ public static class SpiralDB {
                     s_npcSeamstresses.Count,
                     s_badgeDefinitions.Count,
                     s_playerStatues.Count,
-                    s_npcBanks.Count));
+                    s_npcBanks.Count,
+                    s_combatTriggerLists.Count));
         }
         catch (Exception ex) {
             Logger.Error("SpiralDB could not be loaded. {Exception}", Logger.Args(ex));
@@ -221,6 +230,7 @@ public static class SpiralDB {
                 // Clear everything.
                 s_creatureSpellbooks.Clear();
                 s_dropTables.Clear();
+                s_combatTriggerLists.Clear();
                 s_globalRegistry = new();
                 s_npcInventories.Clear();
                 s_npcSpellInventories.Clear();
@@ -330,6 +340,12 @@ public static class SpiralDB {
     public static DropTable GetDropTable(string tableName)
         => s_dropTables.GetValueOrDefault(tableName);
 
+    /// <summary>
+    /// The cheats of the creatures whose template names this trigger list, or null.
+    /// </summary>
+    public static CombatTriggerList GetCombatTriggerList(string name)
+        => string.IsNullOrEmpty(name) ? null : s_combatTriggerLists.GetValueOrDefault(name);
+
     public static bool TryGetNpcInventory(ulong templateID, out NPCInventory npcInventory)
         => s_npcInventories.TryGetValue(templateID, out npcInventory);
 
@@ -338,6 +354,16 @@ public static class SpiralDB {
 
     public static bool TryGetNpcDropTable(ulong templateID, out NpcDropTable npcDropTable)
         => s_npcDropTables.TryGetValue(templateID, out npcDropTable);
+
+    /// <summary>
+    /// A template's drop table entry for one world's zones (its World), if SpiralDB has one.
+    /// </summary>
+    public static bool TryGetNpcDropTable(ulong templateID, string world, out NpcDropTable npcDropTable) {
+        npcDropTable = null;
+
+        return !string.IsNullOrEmpty(world)
+            && s_worldNpcDropTables.TryGetValue((templateID, world.ToLowerInvariant()), out npcDropTable);
+    }
 
     public static bool TryGetTreasureCardInventory(ulong templateID, out NpcTreasureCardInventory inventory)
         => s_treasureCardInventories.TryGetValue(templateID, out inventory);
@@ -422,6 +448,30 @@ public static class SpiralDB {
         return count;
     }
 
+    private static int LoadCombatTriggerLists(string basePath, ConcurrentDictionary<string, CombatTriggerList> target) {
+        var dir = Path.Combine(basePath, "CombatTriggers");
+        if (!Directory.Exists(dir)) {
+            return 0;
+        }
+
+        var count = 0;
+        Parallel.ForEach(Directory.GetFiles(dir, "*.json"), file => {
+            try {
+                using var stream = File.OpenRead(file);
+                var list = JsonSerializer.Deserialize<CombatTriggerList>(stream, s_jsonOptions);
+                if (list != null && !string.IsNullOrEmpty(list.Name)) {
+                    target[list.Name] = list;
+                    Interlocked.Increment(ref count);
+                }
+            } catch (Exception e) {
+                Logger.Warning("SpiralDB combat trigger list {File} could not be read and was skipped: {Reason}",
+                    Logger.Args(Path.GetFileName(file), e.Message));
+            }
+        });
+
+        return count;
+    }
+
     private static int LoadGlobalRegistry(string basePath, GlobalRegistryModel target) {
         var dir = Path.Combine(basePath, "GlobalRegistry");
         if (!Directory.Exists(dir)) {
@@ -498,7 +548,8 @@ public static class SpiralDB {
         return count;
     }
 
-    private static int LoadNpcDropTables(string basePath, ConcurrentDictionary<ulong, NpcDropTable> target) {
+    private static int LoadNpcDropTables(string basePath, ConcurrentDictionary<ulong, NpcDropTable> target,
+        ConcurrentDictionary<(ulong, string), NpcDropTable> worldTarget) {
         var dir = Path.Combine(basePath, "NpcDropTable");
         if (!Directory.Exists(dir)) {
             return 0;
@@ -510,7 +561,10 @@ public static class SpiralDB {
             try {
                 using var stream = File.OpenRead(file);
                 var dropTable = JsonSerializer.Deserialize<NpcDropTable>(stream, s_jsonOptions);
-                if (dropTable != null) {
+                if (dropTable is { World: { Length: > 0 } world }) {
+                    worldTarget[(dropTable.TemplateID, world.ToLowerInvariant())] = dropTable;
+                    Interlocked.Increment(ref count);
+                } else if (dropTable != null) {
                     target[dropTable.TemplateID] = dropTable;
                     Interlocked.Increment(ref count);
                 }
@@ -697,22 +751,44 @@ public static class SpiralDB {
         if (!Directory.Exists(dir)) {
             return 0;
         }
-        var files = Directory.GetFiles(dir, "*.json");
+        // Several files can describe one zone (a file that adds teleports to a zone another file has): their
+        // teleports are merged by trigger name. Files named by number (WizardZoneDatas_<number>) are read first, those
+        // named by zone (WizardZoneDatas_<zone>) last, so theirs win.
+        var files = Directory.GetFiles(dir, "*.json")
+            .OrderBy(f => !char.IsDigit(Path.GetFileName(f).Split('_', 2).ElementAtOrDefault(1)?.FirstOrDefault() ?? '0'))
+            .ThenBy(f => f, StringComparer.Ordinal)
+            .ToArray();
+        var loaded = new WizardZoneData[files.Length];
         var count = 0;
 
-        Parallel.ForEach(files, file => {
+        Parallel.For(0, files.Length, i => {
             try {
-                using var stream = File.OpenRead(file);
-                var zone = JsonSerializer.Deserialize<WizardZoneData>(stream, s_jsonOptions);
-                if (zone != null) {
-                    target[zone.ZoneName] = zone;
+                using var stream = File.OpenRead(files[i]);
+                loaded[i] = JsonSerializer.Deserialize<WizardZoneData>(stream, s_jsonOptions);
+                if (loaded[i] != null) {
                     Interlocked.Increment(ref count);
                 }
             } catch (Exception e) {
                 Logger.Warning("SpiralDB zone data {File} could not be read and was skipped: {Reason}",
-                    Logger.Args(Path.GetFileName(file), e.Message));
+                    Logger.Args(Path.GetFileName(files[i]), e.Message));
             }
         });
+
+        foreach (var zone in loaded) {
+            if (zone?.ZoneName is null) {
+                continue;
+            }
+
+            if (!target.TryGetValue(zone.ZoneName, out var existing)) {
+                target[zone.ZoneName] = zone;
+                continue;
+            }
+
+            foreach (var teleport in zone.Teleports ?? []) {
+                existing.Teleports.RemoveAll(t => t.TriggerName == teleport.TriggerName);
+                existing.Teleports.Add(teleport);
+            }
+        }
 
         return count;
     }

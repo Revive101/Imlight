@@ -150,22 +150,36 @@ internal class SpellFactory : RootDirectoryResourceSingleton<SpellFactory>, IMem
     }
 
     /// <summary>
+    /// Resolves a spell name (a spell template's m_name) to its template ID, or 0.
+    /// </summary>
+    internal static uint GetTemplateIdByName(string spellName)
+        => string.IsNullOrEmpty(spellName) ? 0 : GetTemplateIdByHash(StringHash.Compute(spellName));
+
+    /// <summary>
     /// Resolves a spell name hash to its template ID.
     /// </summary>
     /// <param name="spellHash">The hash of the spell name (StringHash.Compute result).</param>
     /// <returns>The template ID, or 0 if not found.</returns>
     internal static uint GetTemplateIdByHash(uint spellHash) {
-        if (!s_spellTemplates.TryGetValue(spellHash, out _)) {
-            return 0;
-        }
-
         if (!s_spellTemplatePaths.TryGetValue(spellHash, out var path)) {
             return 0;
         }
 
-        CoreObjectFactory.TryGetCoreTemplateID(x => x.m_filename == path, out uint templateId);
-        return templateId;
+        return s_templateIdByPath.Value.GetValueOrDefault(path);
     }
+
+    // Each spell file's template ID, from the template manifest: built once, as a spell's ID is looked up by name
+    // often (tiered spell groups, spell requirements) and a manifest search per name is slow.
+    private static readonly Lazy<Dictionary<string, uint>> s_templateIdByPath = new(() => {
+        var index = new Dictionary<string, uint>(StringComparer.Ordinal);
+        foreach (var location in CoreObjectFactory.TemplateManifest.m_serializedTemplates) {
+            if (location?.m_filename is { } filename) {
+                index.TryAdd(filename, (uint) location.m_id);
+            }
+        }
+
+        return index;
+    });
 
     /// <summary>
     /// Creates an array of spells based on the provided spell effect.

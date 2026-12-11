@@ -30,11 +30,12 @@
  * NOTE:
  * Handles different ward types including damage reductions, absorb shields,
  * and damage type conversion effects. Maintains proper application order for
- * multiple ward effects.
+ * multiple ward effects. The target's held effects (its aura, its shadow self)
+ * and a global damage cap (Equalize) count on every hit and are never used up.
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/22/2026
+ * Last Updated: 12/09/2026
  */
 
 using System;
@@ -64,19 +65,29 @@ internal static class CombatWards {
     internal static List<SpellEffect> FindAppliedWards(CombatDuelSubCircle target,
                                                        SpellEffect spellEffect,
                                                        kHangingDisposition disposition = kHangingDisposition.kBoth) {
-        var appliedCharms = new List<SpellEffect>();
-
-        // Choose the beneficial or harmful wards based on the disposition.
-        var beneficialWards = GetBeneficialWards(target);
-        var harmfulWards = GetHarmfulWards(target);
-        var wards = disposition switch {
-            kHangingDisposition.kBeneficial => beneficialWards,
-            kHangingDisposition.kHarmful => harmfulWards,
-            _ => [.. beneficialWards, .. harmfulWards]
-        };
+        // As the client's CombatResolver::ProcessWards: the hanging list in its order (oldest first, shields and traps
+        // together), one ward for each spell, enchantment, type, school and disposition, the first (oldest) of them.
+        List<SpellEffect> wards = [.. GetDamageWards(target, spellEffect)
+            .Where(x => CombatHangingEffects.MatchesDisposition(x, disposition))
+            .DistinctBy(WardKey)];
         wards = CombatDamageModifiers.WithoutOverTimeWards(wards, spellEffect);
 
-        return [.. wards.DistinctBy(x => x.m_spellTemplateID)];
+        // The target's aura counts on every hit, before its wards (the client's ProcessMultiroundWards runs first): copies,
+        // which the hit never spends; its armor piercing is spent on them first.
+        var auras = disposition == kHangingDisposition.kBoth
+            ? CombatAuras.Clones(target, x => x.m_effectType is kSpellEffects.kModifyIncomingDamage or kSpellEffects.kModifyIncomingDamageFlat
+                                                         or kSpellEffects.kMaximumIncomingDamage
+                                          || IsStealWardFor(x, spellEffect))
+            : [];
+
+        // A global damage cap (Equalize) holds every hit under it while it is the global: copies too.
+        var globalCaps = disposition == kHangingDisposition.kBoth
+            ? CombatEffectApplicator.GetCurrentGlobalEffects(target._duelActor.Duel)
+                .Where(x => x.m_effectType == kSpellEffects.kMaximumIncomingDamage)
+                .Select(x => CombatHangingEffects.CopyForTarget(x, x.m_spellTemplateID))
+            : [];
+
+        return [.. auras, .. wards, .. globalCaps];
     }
 
     /// <summary>
@@ -107,11 +118,49 @@ internal static class CombatWards {
                 continue;
             }
 
-            var damageChange = ward.m_effectParam / 100.0f;
-            initialDamage = (int) Math.Floor(initialDamage * (1 + damageChange));
+            initialDamage = CombatCharms.ScaleByPercent(initialDamage, ward.m_effectParam / 100.0f);
         }
 
         return initialDamage;
+    }
+
+    /// <summary>
+    /// The target's heal wards on a heal or a heal tick, as the client's ward pass plays them: its aura's first (copies,
+    /// never spent), then its hanging ones oldest first, one per spell, type, school and disposition, of the heal's school
+    /// or all schools. A percent ward scales the heal (CombatCharms.ScaleByPercent), a flat one adds to it, an absorb takes
+    /// up to its pool; the hanging ones used are spent (an absorb when its pool is gone).
+    /// </summary>
+    /// <returns>The heal after the wards.</returns>
+    internal static int ApplyIncomingHealWards(CombatDuelSubCircle target, int heal, string school) {
+        bool Matches(SpellEffect x) => x.m_effectType is kSpellEffects.kModifyIncomingHeal or kSpellEffects.kModifyIncomingHealFlat
+                                                        or kSpellEffects.kAbsorbHeal
+                                       && (x.m_sDamageType == "All" || x.m_sDamageType == school || school == "All");
+
+        var hanging = target._hangingEffects.Where(Matches).DistinctBy(WardKey).ToList();
+
+        foreach (var ward in CombatAuras.Clones(target, Matches).Concat(hanging)) {
+            switch (ward.m_effectType) {
+                case kSpellEffects.kModifyIncomingHeal:
+                    heal = CombatCharms.ScaleByPercent(heal, ward.m_effectParam / 100.0f);
+
+                    break;
+                case kSpellEffects.kModifyIncomingHealFlat:
+                    heal = Math.Clamp(heal + ward.m_effectParam, -1_000_000, 1_000_000);
+
+                    break;
+                case kSpellEffects.kAbsorbHeal:
+                    var absorbed = Math.Min(Math.Max(heal, 0), ward.m_effectParam);
+                    ward.m_effectParam -= absorbed;
+                    heal -= absorbed;
+
+                    break;
+            }
+        }
+
+        target._hangingEffects.RemoveAll(x => hanging.Any(used => ReferenceEquals(used, x))
+                                           && (x.m_effectType != kSpellEffects.kAbsorbHeal || x.m_effectParam < 1));
+
+        return Math.Max(heal, 0);
     }
 
     /// <summary>
@@ -139,25 +188,29 @@ internal static class CombatWards {
     }
 
     /// <summary>
-    /// Removes the wards a hit used from the target: every used ward except absorbs, which stay until their pool is spent.
+    /// Removes the wards a hit used from the target: every used ward except absorbs, which stay until their pool is spent,
+    /// and multi-round wards, which stay until their rounds run out.
     /// </summary>
     /// <param name="target">The combat participant that carries the wards.</param>
     /// <param name="usedWards">The wards that were applied to the hit.</param>
-    internal static void RemoveSpentWards(CombatDuelSubCircle target, List<SpellEffect> usedWards) {
-        target._hangingEffects.RemoveAll(x => usedWards.Any(ward => ReferenceEquals(ward, x))
-                                           && (x.m_effectType != kSpellEffects.kAbsorbDamage || x.m_effectParam < 1));
-    }
+    /// <returns>How many were removed; each plays its burn (CombatHangingEffects.BurnTime).</returns>
+    internal static int RemoveSpentWards(CombatDuelSubCircle target, List<SpellEffect> usedWards)
+        => target._hangingEffects.RemoveAll(x => usedWards.Any(ward => ReferenceEquals(ward, x))
+                                              && !CombatHangingEffects.IsMultiRound(x)
+                                              && (x.m_effectType != kSpellEffects.kAbsorbDamage || x.m_effectParam < 1));
 
-    private static List<SpellEffect> GetBeneficialWards(CombatDuelSubCircle target) => [.. GetDamageWards(target)
-            .Where(x => !CombatHangingEffects.IsHarmful(x))
-            .Reverse()];
+    // An incoming steal health ward meets only steal health hits (the client's ward for the type).
+    private static bool IsStealWardFor(SpellEffect ward, SpellEffect hit)
+        => ward.m_effectType == kSpellEffects.kModifyIncomingStealHealth && hit?.m_effectType == kSpellEffects.kStealHealth;
 
-    private static List<SpellEffect> GetHarmfulWards(CombatDuelSubCircle target) => [.. GetDamageWards(target)
-            .Where(CombatHangingEffects.IsHarmful)
-            .Reverse()];
+    // The client's one-ward-per key: spell, enchantment, type, school and disposition.
+    private static (uint, uint, kSpellEffects, string, bool) WardKey(SpellEffect x)
+        => (x.m_spellTemplateID, x.m_enchantmentSpellTemplateID, x.m_effectType, x.m_sDamageType.ToString(),
+            CombatHangingEffects.IsHarmful(x));
 
-    private static IEnumerable<SpellEffect> GetDamageWards(CombatDuelSubCircle target) => target._hangingEffects
-            .Where(x => x.m_effectType is kSpellEffects.kModifyIncomingDamage
+    private static IEnumerable<SpellEffect> GetDamageWards(CombatDuelSubCircle target, SpellEffect hit) => target._hangingEffects
+            .Where(x => IsStealWardFor(x, hit)
+                     || x.m_effectType is kSpellEffects.kModifyIncomingDamage
                                        or kSpellEffects.kAbsorbDamage
                                        or kSpellEffects.kModifyIncomingDamageType
                                        or kSpellEffects.kModifyIncomingDamageOverTime

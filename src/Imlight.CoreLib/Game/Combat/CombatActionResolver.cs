@@ -29,11 +29,18 @@
  * 
  * NOTE:
  * Handles random spell selections, X-pip cost calculations, and manages
- * the effect stack for proper client synchronization.
+ * the effect stack for proper client synchronization. A pick-your-targets
+ * spell's effects reach the circles the wizard picked (all it may when
+ * none were picked), and a TargetCountSpellEffect takes its effect list
+ * for how many there are.
+ *
+ * TODO:
+ * - Whether the client wants the effect stack told which count's list a
+ *   TargetCountSpellEffect used is unconfirmed.
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/09/2026
  */
 
 using Imcodec.ObjectProperty.TypeCache;
@@ -79,14 +86,16 @@ internal static class CombatActionResolver {
         var critMultiplier = 1f;
         var landedCrit = false;
         var critPrimaryTarget = action.SelectedTarget;
-        if (critPrimaryTarget is not null) {
+        // A duel whose rules forbid crits (m_noCrits) never rolls one.
+        if (critPrimaryTarget is not null && action.SpellCaster._duelActor.Duel.m_duelModifier?.m_noCrits != true) {
             var spellSchool = MagicSchools.GetMagicSchool(action.Spell.m_magicSchoolID)?.m_schoolName;
             if (spellSchool is not null) {
                 var isHealCast = action.SpellTemplate.m_effects
-                    .Any(x => x.m_effectType == kSpellEffects.kHeal);
+                    .Any(x => CombatCriticals.IsCritHeal(x.m_effectType));
                 var isOffensiveCast = critPrimaryTarget.CurrentTeam != action.SpellCaster.CurrentTeam;
                 if (isHealCast || isOffensiveCast) {
-                    landedCrit = CombatCriticals.RollsCritical(action.SpellCaster, critPrimaryTarget, spellSchool, isHealCast);
+                    landedCrit = action.SpellCaster.HasCheat(CombatCheatFlags.AlwaysCrit)
+                              || CombatCriticals.RollsCritical(action.SpellCaster, critPrimaryTarget, spellSchool, isHealCast);
                     if (landedCrit) {
                         critMultiplier = CombatCriticals.GetCritMultiplier(action.SpellCaster, critPrimaryTarget, spellSchool, isHealCast);
                     }
@@ -98,11 +107,40 @@ internal static class CombatActionResolver {
             Action = action,
             AllEffects = allEffects,
             CritMultiplier = critMultiplier,
+            IsAura = CombatAuras.IsAuraSpell(action.SpellTemplate),
+            Picked = action.PickedTargets,
         };
 
         foreach (var spellEffect in action.SpellTemplate.m_effects) {
-            if (spellEffect is ShadowSpellEffect or ShadowPactSpellEffect) {
-                Logger.Debug("Shadow effect {0} skipped; shadow mechanics are not implemented yet.", [spellEffect.GetType().Name]);
+            // A pick-your-targets spell: its effects for the number of targets picked.
+            if (spellEffect is TargetCountSpellEffect counted) {
+                ApplyTargetCountEffect(state, counted, action.SelectedTarget, ref combatAction);
+
+                continue;
+            }
+
+            // An afterlife hangs whole; what it holds happens after its target's defeat (CombatAfterlife).
+            if (CombatAfterlife.IsAfterlife(spellEffect)) {
+                ApplyEffectToTargets(state, spellEffect, action.SelectedTarget, false, ref combatAction);
+
+                continue;
+            }
+
+            // A count-based list waits for the cast's other effects: it gives one of its effects per crit or defeat they made.
+            if (spellEffect is CountBasedSpellEffect) {
+                continue;
+            }
+
+            // A random per target rolls for each of its targets apart (Blade Dance), each roll sent in target order.
+            if (spellEffect is RandomPerTargetSpellEffect perTarget) {
+                ApplyRandomPerTarget(state, perTarget, action.SelectedTarget, ref combatAction);
+
+                continue;
+            }
+
+            // A shadow wrapper (a pact too) applies every effect it holds, not one chosen by pips.
+            if (spellEffect is ShadowSpellEffect shadow) {
+                ApplyShadowEffect(state, shadow, action.SelectedTarget, ref combatAction);
 
                 continue;
             }
@@ -128,18 +166,36 @@ internal static class CombatActionResolver {
             ApplyEffectToTargets(state, chosenEffect, action.SelectedTarget, false, ref combatAction);
         }
 
+        foreach (var counted in action.SpellTemplate.m_effects.OfType<CountBasedSpellEffect>()) {
+            var count = counted.m_mode == CountBasedType.CBT_SpellKills
+                ? state.DamagedTargets.Count(x => !x.IsAlive)
+                : landedCrit ? state.CritEligibleTargetSlots.Count : 0;
+            foreach (var given in (counted.m_effectList ?? []).Where(x => x is not null).Take(count)) {
+                ApplyEffectToTargets(state, given, action.SelectedTarget, false, ref combatAction);
+            }
+        }
+
         spellWorthCasting = state.SpellWorthCasting;
+        action.PlayedActs = state.PlayedActs;
+        action.StealActs = state.StealActs;
         charmsAffectingThisSpell = state.Charms;
 
-        // A charm is spent once per cast however many of the spell's effects it boosts.
-        cinematicTime += state.CinematicTime + (charmsAffectingThisSpell.Count * CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME);
+        cinematicTime += state.CinematicTime;
         var critEligibleTargetSlots = state.CritEligibleTargetSlots;
 
+        // Each participant the spell reached gains what its pip auras give (Empowerment, Adapt).
+        foreach (var slot in combatAction.m_targetSubcircleList.Distinct()) {
+            CombatAuras.GrantIncomingPips(action.SpellCaster._duelActor.SubCircles.FirstOrDefault(x => x.SlotIndex == slot),
+                action.Spell);
+        }
+
         if (critEligibleTargetSlots.Count > 0) {
+            // A blocked entry: the client crits only the heals on that target (its own check), as the server does.
+            var circles = action.SpellCaster._duelActor.SubCircles;
             combatAction.m_CritHitList = [.. critEligibleTargetSlots.Select(slot => new TargetCritHit {
                 m_target = slot,
                 m_mult = landedCrit ? critMultiplier : 0f,
-                m_blocked = false,
+                m_blocked = circles.FirstOrDefault(x => x.SlotIndex == slot)?.CheatBlockCrit == true,
             })];
 
             if (landedCrit) {
@@ -147,8 +203,12 @@ internal static class CombatActionResolver {
             }
         }
 
-        // Remove all charms that were applied to this spell from the caster's hanging effects.
-        CombatHangingEffects.RemoveInstances(action.SpellCaster, charmsAffectingThisSpell);
+        // Remove the charms applied to this spell from the caster (a multi-round one stays); each burns before the cast.
+        cinematicTime += CombatHangingEffects.RemoveInstances(action.SpellCaster,
+                             charmsAffectingThisSpell.Where(x => !CombatHangingEffects.IsMultiRound(x)))
+                       * CombatHangingEffects.CharmBurnTime;
+        cinematicTime += CombatCharms.ShadowSelfChargesFor(action.SpellCaster, action.SpellTemplate.m_effects)
+                       * CombatHangingEffects.CharmBurnTime;
         combatAction.m_effectChosen = effectStack.GetStackAsUint();
         combatAction.m_handledRandomSpellPerTarget = true;
 
@@ -163,22 +223,45 @@ internal static class CombatActionResolver {
         public List<SpellEffect> AllEffects { get; init; }
         public float CritMultiplier { get; init; }
         public List<SpellEffect> Charms { get; set; } = [];
+        // An Aura spell: its modifiers become its targets' aura, and the targets it has given it so far.
+        public bool IsAura { get; init; }
+        // The targets of a pick-your-targets spell: those the wizard picked, then those its effects for that count take.
+        public List<CombatDuelSubCircle> Picked { get; set; }
+        public HashSet<CombatDuelSubCircle> AuraTargets { get; } = [];
         public List<int> CritEligibleTargetSlots { get; } = [];
+        public HashSet<CombatDuelSubCircle> DamagedTargets { get; } = [];
         public bool SpellWorthCasting { get; set; }
+        // Inside a shadow wrapper: the client keeps those effects with the shadow (its shadow list), never as the aura.
+        public bool InShadow { get; set; }
         public float CinematicTime { get; set; }
+        // The acts of the effects that reached a target: the client plays only those, not a list's other branches.
+        public HashSet<int> PlayedActs { get; } = [];
+        // The acts of the steal effects among them, which play their Take and Give stages instead.
+        public HashSet<int> StealActs { get; } = [];
 
     }
 
     private static void ApplyEffectToTargets(CastState state, SpellEffect effect, CombatDuelSubCircle selectedTarget, bool isConditionalChild, ref CombatAction combatAction) {
         var action = state.Action;
+        if (effect is HangingConversionSpellEffect conversion) {
+            ApplyConversion(state, conversion, selectedTarget, ref combatAction);
+
+            return;
+        }
+
         state.AllEffects.Add(effect);
         state.Charms = CombatCharms.FindAppliedCharms(action.SpellCaster, [.. state.AllEffects]);
 
         // A global effect has no real targets; GetEffectTargets yields the caster so the cast is not skipped.
         var targets = isConditionalChild
             ? GetConditionalChildTargets(effect, action.SpellCaster, selectedTarget)
-            : GetEffectTargets(effect, action.SpellCaster, selectedTarget);
-        targets = CombatParticipantStates.WithoutUntargetable(targets, action.SpellCaster);
+            : GetEffectTargets(effect, action.SpellCaster, selectedTarget, state.Picked);
+        // An untargetable participant is out of reach, except for the effect that makes it targetable again (a Devour's
+        // end spell starts with it; its later effects then reach the freed participant).
+        if (effect.m_effectType != kSpellEffects.kForceTargetable) {
+            targets = CombatParticipantStates.WithoutUntargetable(targets, action.SpellCaster);
+        }
+
         if (targets.Length == 0) {
             return;
         }
@@ -191,14 +274,23 @@ internal static class CombatActionResolver {
             state.SpellWorthCasting = true;
         }
 
+        // The client logs each effect it resolves alike ("EffectTargetPairList::ProcessTargets"): dev/temp/effect_compare.py.
+        foreach (var target in targets) {
+            Logger.Debug("Duel {DuelId} | Effects | Caster:{Caster} Target:{Target} Effect:{Effect} Param:{Param}",
+                Logger.Args(action.SpellCaster._duelActor.Duel.m_duelID.Full, action.SpellCaster.SlotIndex, target.SlotIndex,
+                    effect.m_effectType, effect.m_effectParam));
+        }
+
         // Inform each of the targets of this spell that they've been targeted by this effect.
         UpdateCombatActionTargets(ref combatAction, targets);
         InformDuelParticipantsOfEffect(action.SpellCaster, targets, effect);
 
-        // The effect types CombatEffectApplicator applies critMultiplier to.
-        if (effect.m_effectType is kSpellEffects.kDamage
-                                or kSpellEffects.kDamagePerTotalPipPower
-                                or kSpellEffects.kHeal) {
+        if (effect.m_effectType is kSpellEffects.kDamage or kSpellEffects.kDamagePerTotalPipPower) {
+            state.DamagedTargets.UnionWith(targets);
+        }
+
+        // The client multiplies every crit-eligible effect on a target in the crit list, as CombatEffectApplicator does.
+        if (CombatCriticals.IsCritEligible(effect.m_effectType)) {
             foreach (var target in targets) {
                 if (!state.CritEligibleTargetSlots.Contains(target.SlotIndex)) {
                     state.CritEligibleTargetSlots.Add(target.SlotIndex);
@@ -207,21 +299,177 @@ internal static class CombatActionResolver {
         }
 
         if (effect.m_effectType == kSpellEffects.kStun && combatAction.m_stunResistRoll == 0) {
-            combatAction.m_stunResistRoll = (byte) Random.Shared.Next(1, 101);
+            // The client's max stun cheat: the caster's roll is the highest, so only a full resist stops it.
+            combatAction.m_stunResistRoll = (byte) (action.SpellCaster.HasCheat(CombatCheatFlags.MaxStun) ? 100 : Random.Shared.Next(1, 101));
         }
 
         var effectContext = new CombatEffectContext(action.Spell.m_templateID, state.CritMultiplier, combatAction.m_stunResistRoll);
-        state.CinematicTime += CombatEffectApplicator.ApplyEffect(effect,
-                                                                  [.. state.Charms],
-                                                                  action.SpellCaster,
-                                                                  targets,
-                                                                  effectContext);
+        if (!state.InShadow && CombatAuras.PlaysAsAura(effect)) {
+            state.PlayedActs.Add(effect.m_actNum);
+            state.CinematicTime += CombatAuras.Apply(effect, action.SpellCaster, targets, effectContext, state.AuraTargets);
+
+            return;
+        }
+
+        var effectTime = CombatEffectApplicator.ApplyEffect(effect,
+                                                            [.. state.Charms],
+                                                            action.SpellCaster,
+                                                            targets,
+                                                            effectContext);
+        state.CinematicTime += effectTime;
+
+        // A removal, steal, push or swap that found nothing plays no act (a Leviathan's charm removal on a target with none:
+        // the client's log shows only its damage act).
+        if (effect.m_effectType == kSpellEffects.kStealHealth) {
+            state.StealActs.Add(effect.m_actNum);
+        } else if (effectTime > 0 || CombatHangingEffects.GetKinds(effect.m_effectType) == CombatHangingEffects.HangingKind.None) {
+            state.PlayedActs.Add(effect.m_actNum);
+        }
+
         CombatHangingEffects.LogHangingState(action.SpellCaster, targets);
+    }
+
+    private static void ApplyRandomPerTarget(CastState state, RandomPerTargetSpellEffect perTarget, CombatDuelSubCircle selectedTarget,
+                                             ref CombatAction combatAction) {
+        var choices = perTarget.m_effectList?.Where(x => x is not null).ToList() ?? [];
+        if (choices.Count == 0) {
+            return;
+        }
+
+        combatAction.m_randomSpellEffectPerTargetRolls ??= [];
+        foreach (var target in GetEffectTargets(perTarget, state.Action.SpellCaster, selectedTarget, state.Picked)) {
+            var roll = Random.Shared.Next(choices.Count);
+            combatAction.m_randomSpellEffectPerTargetRolls.Add(roll);
+            ApplyConditionalChoice(state, choices[roll], target, ref combatAction);
+        }
+    }
+
+    /// <summary>
+    /// A hanging conversion (CombatConversions): what it takes from each carrier, then what it gives for it.
+    /// </summary>
+    private static void ApplyConversion(CastState state, HangingConversionSpellEffect conversion, CombatDuelSubCircle selectedTarget,
+                                        ref CombatAction combatAction) {
+        var caster = state.Action.SpellCaster;
+        var carriers = CombatParticipantStates.WithoutUntargetable(
+            GetEffectTargets(conversion, caster, selectedTarget, state.Picked), caster);
+        var context = new CombatEffectContext(state.Action.Spell.m_templateID, state.CritMultiplier, combatAction.m_stunResistRoll);
+
+        foreach (var carrier in carriers) {
+            var taken = CombatConversions.Take(conversion, carrier, out var amount);
+            if (taken == 0) {
+                continue;
+            }
+
+            state.PlayedActs.Add(conversion.m_actNum);
+            state.CinematicTime += taken * CombatHangingEffects.BurnTime;
+
+            foreach (var output in CombatConversions.Outputs(conversion, taken, amount)) {
+                var targets = TargetsOf(output, carrier);
+                if (targets.Length == 0) {
+                    continue;
+                }
+
+                foreach (var target in targets) {
+                    Logger.Debug("Duel {DuelId} | Effects | Caster:{Caster} Target:{Target} Effect:{Effect} Param:{Param}",
+                        Logger.Args(caster._duelActor.Duel.m_duelID.Full, caster.SlotIndex, target.SlotIndex, output.m_effectType,
+                            output.m_effectParam));
+                }
+
+                UpdateCombatActionTargets(ref combatAction, targets);
+                state.CinematicTime += CombatAuras.PlaysAsAura(output)
+                    ? CombatAuras.Apply(output, caster, targets, context, state.AuraTargets)
+                    : CombatEffectApplicator.ApplyEffect(output, [.. state.Charms], caster, targets, context);
+            }
+        }
+
+        CombatDuelSubCircle[] TargetsOf(SpellEffect output, CombatDuelSubCircle carrier) => conversion.m_applyToEffectSource
+            ? [carrier]
+            : CombatParticipantStates.WithoutUntargetable(GetEffectTargets(output, caster, selectedTarget, state.Picked), caster);
+    }
+
+    /// <summary>
+    /// A pick-your-targets spell (Ra Tier 2b): the effect list for the number of targets taken (its first for one, as
+    /// many as it has at most), applied to them.
+    /// </summary>
+    private static void ApplyTargetCountEffect(CastState state, TargetCountSpellEffect counted, CombatDuelSubCircle selectedTarget,
+                                               ref CombatAction combatAction) {
+        var lists = counted.m_effectLists?.Where(x => x is not null).ToList() ?? [];
+        var targets = MultiTargets(counted, state.Action.SpellCaster, state.Picked, lists.Count);
+        if (targets.Length == 0) {
+            return;
+        }
+
+        state.Picked = [.. targets];
+        foreach (var child in lists[targets.Length - 1].m_effectList.Where(x => x is not null)) {
+            ApplyConditionalChoice(state, child, selectedTarget, ref combatAction, conditional: false);
+        }
+    }
+
+    /// <summary>
+    /// Whether a spell has its caster pick its targets (a multi-target effect, as Ra Tier 2b or Scorching Scimitars).
+    /// </summary>
+    internal static bool PicksTargets(SpellTemplate template)
+        => template?.m_effects is { } effects
+           && CombatCheats.Effects(effects).Any(x => x.m_effectTarget is kEffectTarget.kMultiTargetEnemy
+                                                                     or kEffectTarget.kMultiTargetFriendly
+                                                                     or kEffectTarget.kAtLeastOneEnemy);
+
+    /// <summary>
+    /// The targets of a multi-target effect: the living ones of its side the caster picked, or, with none picked (a
+    /// creature's cast, a cheat's), every living one of that side; at most <paramref name="max"/>, in circle order.
+    /// </summary>
+    private static CombatDuelSubCircle[] MultiTargets(SpellEffect effect, CombatDuelSubCircle caster,
+                                                      IReadOnlyList<CombatDuelSubCircle> picked, int max = int.MaxValue) {
+        var friendly = effect.m_effectTarget == kEffectTarget.kMultiTargetFriendly;
+        var valid = caster._duelActor.ActiveSubCircles
+            .Where(x => x.IsAlive && x.AddedToDuel && (x.CurrentTeam == caster.CurrentTeam) == friendly)
+            .OrderBy(x => x.SlotIndex).ToList();
+        var chosen = picked?.Where(valid.Contains).ToList() is { Count: > 0 } wanted ? wanted : valid;
+
+        return [.. chosen.Take(Math.Max(0, max))];
+    }
+
+    private static void ApplyShadowEffect(CastState state, ShadowSpellEffect shadow, CombatDuelSubCircle selectedTarget, ref CombatAction combatAction) {
+        var spellId = state.Action.Spell.m_templateID;
+        var presence = CombatShadow.Begin(state.Action.SpellCaster, shadow, spellId);
+        var wasInShadow = state.InShadow;
+        state.InShadow = true;
+
+        // A pact's tribute comes from its target (the caster for a self pact) at the caster's next turns. The client gives
+        // its own copy of the pact its target from the action (m_shadowPactTarget; without one it plays no pact) and pairs
+        // the pact with that target among the action's (Shadow Self Shepherd's enemy); it plays the pact's act and adding
+        // (Shrike's Act1 4.00 s, then AddHanging1 1.00 s).
+        if (shadow is ShadowPactSpellEffect pact) {
+            var pactTarget = pact.m_effectTarget == kEffectTarget.kSelf ? state.Action.SpellCaster : selectedTarget;
+            if (pactTarget is not null) {
+                combatAction.m_shadowPactTarget = pactTarget.SlotIndex;
+                UpdateCombatActionTargets(ref combatAction, [pactTarget]);
+                state.PlayedActs.Add(pact.m_actNum);
+                state.CinematicTime += SpellCinematics.GetAddHangingTime(SpellFactory.GetBaseSpellName(spellId), pact.m_actNum);
+            }
+
+            state.CinematicTime += CombatShadow.ApplyPact(pact, state.Action.SpellCaster, pactTarget, presence);
+            state.SpellWorthCasting = true;
+        }
+
+        foreach (var child in shadow.m_effectList.Where(x => x is not null)) {
+            // A shadow self holds its own modifiers apart, as an aura's are held.
+            if (presence?.Kind == kSpellEffects.kShadowSelf && CombatShadow.IsHeld(child)) {
+                presence.Held.Add(CombatHangingEffects.CopyForTarget(child, spellId));
+                state.SpellWorthCasting = true;
+
+                continue;
+            }
+
+            ApplyConditionalChoice(state, child, selectedTarget, ref combatAction, conditional: false);
+        }
+
+        state.InShadow = wasInShadow;
     }
 
     private static void ApplyConditionalEffect(CastState state, ConditionalSpellEffect conditional, CombatDuelSubCircle selectedTarget, ref CombatAction combatAction) {
         var caster = state.Action.SpellCaster;
-        var targets = GetEffectTargets(conditional, caster, selectedTarget);
+        var targets = GetEffectTargets(conditional, caster, selectedTarget, state.Picked);
 
         // Every target picks its element before any of them is applied.
         var chosen = targets.Select(target => FindMatchingElement(conditional, caster, target)).ToArray();
@@ -254,11 +502,19 @@ internal static class CombatActionResolver {
         return null;
     }
 
-    private static void ApplyConditionalChoice(CastState state, SpellEffect choice, CombatDuelSubCircle target, ref CombatAction combatAction) {
+    /// <param name="conditional">Whether the effect is a conditional's choice, aimed at the target that chose it; else it
+    /// finds its own targets from the cast's (a shadow wrapper's effects).</param>
+    private static void ApplyConditionalChoice(CastState state, SpellEffect choice, CombatDuelSubCircle target, ref CombatAction combatAction,
+                                               bool conditional = true) {
         switch (choice) {
+            case ShadowSpellEffect shadow:
+                // A shadow wrapper or pact inside a list (a pick-your-targets spell's): played as at the top.
+                ApplyShadowEffect(state, shadow, target, ref combatAction);
+
+                break;
             case EffectListSpellEffect list:
                 foreach (var child in list.m_effectList) {
-                    ApplyConditionalChoice(state, child, target, ref combatAction);
+                    ApplyConditionalChoice(state, child, target, ref combatAction, conditional);
                 }
 
                 break;
@@ -271,7 +527,7 @@ internal static class CombatActionResolver {
 
                 break;
             default:
-                ApplyEffectToTargets(state, choice, target, true, ref combatAction);
+                ApplyEffectToTargets(state, choice, target, conditional, ref combatAction);
 
                 break;
         }
@@ -282,7 +538,17 @@ internal static class CombatActionResolver {
             return GetEffectTargets(effect, caster, target);
         }
 
-        // todo: team-wide and minion children of a conditional are unconfirmed; they take the conditional's target only.
+        // A part aimed at the caster's or the target's minion goes to that participant's own minions (the client's minion
+        // effects refuse any target that is not a minion; the Monstrology minion cards' kMinionRankDamage parts).
+        if (effect.m_effectTarget is kEffectTarget.kCasterMinion or kEffectTarget.kTargetMinion) {
+            var owner = effect.m_effectTarget == kEffectTarget.kCasterMinion ? caster : target;
+
+            return owner is null ? [] : [.. caster._duelActor.ActiveSubCircles.Where(x => x.IsSummonedMinion && x.IsAlive
+                && x.CombatParticipant?.m_minionSubCircle == owner.SlotIndex)];
+        }
+
+        // todo: team-wide children of a conditional are unconfirmed; they take the conditional's target only. A part's target
+        // matches its conditional's in the game's spells but for some battleground and test spells.
         return [target];
     }
 
@@ -385,6 +651,16 @@ internal static class CombatActionResolver {
             && spellTemplate.m_effects.Any(x => x.m_effectTarget == kEffectTarget.kSelf)) {
             combatAction.m_targetSubcircleList.Remove(casterIndex);
         }
+
+        // A global effect (a bubble) aims at nobody, yet its cast lists the caster; beside real targets that shows the
+        // spell hitting the caster too: Infestation (damage, then a global outgoing-damage bubble) struck its own
+        // spider. A spell whose other effects reach the caster's side keeps it.
+        var reachesOwnSide = spellTemplate.m_effects.Any(x => x.m_effectTarget is kEffectTarget.kFriendlyTeam
+            or kEffectTarget.kFriendlyTeamAllAtOnce or kEffectTarget.kFriendlySingle or kEffectTarget.kFriendlySingleNotMe);
+        if (combatAction.m_targetSubcircleList.Count > 1 && !reachesOwnSide
+            && spellTemplate.m_effects.Any(x => x.m_effectTarget == kEffectTarget.kGlobal)) {
+            combatAction.m_targetSubcircleList.Remove(casterIndex);
+        }
     }
 
     private static void InformDuelParticipantsOfEffect(CombatDuelSubCircle caster, CombatDuelSubCircle[] targets, SpellEffect effect) {
@@ -400,14 +676,21 @@ internal static class CombatActionResolver {
         }
     }
 
-    private static CombatDuelSubCircle[] GetEffectTargets(SpellEffect effect, CombatDuelSubCircle caster, CombatDuelSubCircle target) {
+    private static CombatDuelSubCircle[] GetEffectTargets(SpellEffect effect, CombatDuelSubCircle caster, CombatDuelSubCircle target,
+                                                          IReadOnlyList<CombatDuelSubCircle> picked = null) {
         var targets = Array.Empty<CombatDuelSubCircle>();
         var _activeSubCircles = caster._duelActor.ActiveSubCircles;
 
         switch (effect.m_effectTarget) {
             case kEffectTarget.kEnemySingle:
             case kEffectTarget.kFriendlySingle:
+            case kEffectTarget.kPreselectedEnemySingle:
                 targets = [target];
+                break;
+            case kEffectTarget.kMultiTargetEnemy:
+            case kEffectTarget.kMultiTargetFriendly:
+            case kEffectTarget.kAtLeastOneEnemy:
+                targets = MultiTargets(effect, caster, picked);
                 break;
             case kEffectTarget.kMinion:
             case kEffectTarget.kFriendlyMinion:

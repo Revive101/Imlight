@@ -58,6 +58,13 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
     private readonly Dictionary<string, (IActorRef Actor, CoreObject Object, string Tag)> _triggerObjects = new(StringComparer.OrdinalIgnoreCase);
 
     private const string START_ZONE_EVENT = "StartZone";
+    private const string ENTER_ZONE_EVENT = "EnterZone";
+
+    // A player who just joined, until their EnterZone has run and the enables it posts have landed: a volume they
+    // spawned inside reports them at once, and its trigger may still be spent from their last visit.
+    private static readonly TimeSpan s_arrivalSettle = TimeSpan.FromMilliseconds(750);
+    private static readonly TimeSpan s_arrivalLongest = TimeSpan.FromSeconds(3);
+    private readonly Dictionary<IActorRef, List<(ZONE_102_PROTOCOL.MSG_POSTEVENT Message, IActorRef Sender)>> _arriving = [];
 
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONELOADRESULTS))]
     public override void ReceiveZoneLoadResults(ZONE_102_PROTOCOL.MSG_ZONELOADRESULTS message) {
@@ -85,6 +92,8 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
             _orderedTriggers.Add((trigger, triggerActor));
         }
 
+        MapGateRequirements();
+
         // Triggers that start enabled bring their own objects with them.
         _triggerObjects.Clear();
         foreach (var (trigger, _) in _orderedTriggers) {
@@ -104,11 +113,68 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
         }
     }
 
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_ZONEBROADCAST))]
+    public override void ReceiveZoneBroadcast(ZONE_102_PROTOCOL.MSG_ZONEBROADCAST message) {
+        foreach (var internalMessage in message.Messages ?? []) {
+            if (internalMessage is ZONE_102_PROTOCOL.MSG_ADDPLAYER { PlayerActor: { } joined }) {
+                _arriving[joined] = [];
+                ScheduleArrivalRelease(joined, s_arrivalLongest);
+            }
+            else if (internalMessage is ZONE_102_PROTOCOL.MSG_REMOVEPLAYER { PlayerActor: { } left }) {
+                _arriving.Remove(left);
+                Timers.Cancel(ArrivalKey(left));
+            }
+        }
+
+        // Player moves matter only to the objects triggers spawned (an arena door checks who may pass),
+        // not to the triggers themselves.
+        if (message.Messages is { Length: > 0 } moves && moves.All(m => m is ZONE_102_PROTOCOL.MSG_PLAYERMOVE)) {
+            foreach (var owned in _triggerObjects.Values) {
+                foreach (var move in moves) {
+                    owned.Actor.Forward(move);
+                }
+            }
+
+            return;
+        }
+
+        base.ReceiveZoneBroadcast(message);
+    }
+
+    private void ScheduleArrivalRelease(IActorRef player, System.TimeSpan delay)
+        => Timers.StartSingleTimer(ArrivalKey(player), new ZONE_102_PROTOCOL.MSG_RELEASEARRIVALEVENTS { PlayerActor = player }, delay);
+
+    [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_RELEASEARRIVALEVENTS))]
+    private void ReceiveReleaseArrivalEvents(ZONE_102_PROTOCOL.MSG_RELEASEARRIVALEVENTS message) {
+        if (message.PlayerActor is null || !_arriving.Remove(message.PlayerActor, out var held)) {
+            return;
+        }
+
+        foreach (var (heldMessage, sender) in held) {
+            Self.Tell(heldMessage, sender);
+        }
+    }
+
+    private static string ArrivalKey(IActorRef player) => $"arrival-{player.Path}";
+
     [MessageHandler(typeof(ZONE_102_PROTOCOL.MSG_POSTEVENT))]
     private void ReceivePostEvent(ZONE_102_PROTOCOL.MSG_POSTEVENT message) {
+        // The volumes a player spawned inside wait for their EnterZone: a boss's taunt re-enabled by the zone's
+        // EnterZone would otherwise miss a volume that reported the player a moment before.
+        if (message.PlayerSpawned && message.EventName != ENTER_ZONE_EVENT
+            && message.PlayerActor is not null && _arriving.TryGetValue(message.PlayerActor, out var held)) {
+            held.Add((message, Sender));
+
+            return;
+        }
+
         // Ask for the wizard without blocking; the event comes back with it attached.
         if (NeedsWizard(message) && !PostEventWizardQuery.TryResolve(Self, Sender, message)) {
             return;
+        }
+
+        if (message.EventName == ENTER_ZONE_EVENT && message.PlayerActor is not null && _arriving.ContainsKey(message.PlayerActor)) {
+            ScheduleArrivalRelease(message.PlayerActor, s_arrivalSettle);
         }
 
         // Client wads pair multiple triggers on the same event; every passing trigger fires
@@ -261,6 +327,9 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
 
             if (trigger.m_activateEvents?.Any(e => e.ToString() == eventName) == true) {
                 Zone.ScriptState.SetTriggerEnabled(name, true);
+                // Re-armed with its fires back: a room's entry trigger that re-enables its one-shot fight each time the
+                // player comes in lets a lost fight be fought again in the same instance.
+                Zone.ScriptState.ResetTriggerFires(name);
                 SpawnTriggerObject(trigger);
             }
 
@@ -277,6 +346,59 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
                 DespawnTriggerObject(trigger);
             }
         }
+    }
+
+    private void MapGateRequirements() {
+        // A gauntlet door spawned by a trigger ("PA_ArenaDoor01") stands in front of the volume whose
+        // entrance trigger takes players through ("Enter_ Volume_Areana_01"): the same number. The door
+        // looks open to the players that trigger lets through, so it shares that trigger's requirements.
+        Zone.GateRequirements.Clear();
+        var entrances = _orderedTriggers
+            .Select(x => x.Trigger)
+            // A requirement Imcodec cannot decode is skipped when evaluated, as the entrance itself does.
+            .Where(t => t is not null
+                        && HasTeleportResult(t)
+                        && t.m_requirements?.m_requirements is { Count: > 0 })
+            .ToList();
+
+        foreach (var (trigger, _) in _orderedTriggers) {
+            var info = trigger?.m_triggerObjInfo;
+            if (info is null || info.m_templateID != QuestGateDoorComponent.GAUNTLET_DOOR_TEMPLATE_ID) {
+                continue;
+            }
+
+            var doorTag = (string) info.m_zoneTag;
+            var number = TrailingNumber(doorTag);
+            if (number is null) {
+                continue;
+            }
+
+            var entrance = entrances.FirstOrDefault(t => t.m_fireEvents?.Any(e => {
+                var eventName = (string) e;
+                return eventName.StartsWith("Enter_", StringComparison.Ordinal) && TrailingNumber(eventName) == number;
+            }) == true);
+            if (entrance is not null) {
+                Zone.GateRequirements[doorTag] = entrance.m_requirements;
+            }
+        }
+    }
+
+    private static string TrailingNumber(string text) {
+        if (string.IsNullOrEmpty(text)) {
+            return null;
+        }
+
+        var end = text.Length;
+        while (end > 0 && char.IsWhiteSpace(text[end - 1])) {
+            end--;
+        }
+
+        var start = end;
+        while (start > 0 && char.IsDigit(text[start - 1])) {
+            start--;
+        }
+
+        return start == end ? null : text[start..end].TrimStart('0');
     }
 
     private void SpawnTriggerObject(Trigger trigger) {
@@ -367,7 +489,8 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
         => trigger.m_results?.m_results?.Any(result => result is ResTeleport) == true;
 
     private static Trigger PickTeleportTrigger(List<(Trigger Trigger, IActorRef Actor)> passing, ZONE_102_PROTOCOL.MSG_POSTEVENT message) {
-        // ReqHasQuest also passes for a completed quest: prefer the trigger naming a currently active quest, else the last passing one.
+        // ReqHasQuest also passes for a completed quest: prefer the trigger naming a currently active quest (through
+        // ReqHasQuest or ReqHasGoal), else the last passing one.
         var teleports = passing.Where(x => HasTeleportResult(x.Trigger)).Select(x => x.Trigger).ToList();
         if (teleports.Count <= 1) {
             return teleports.FirstOrDefault();
@@ -399,6 +522,11 @@ internal sealed class ZoneTriggerSupervisor(Core.Zone zone) : ZoneEntitySupervis
             }
             else if (requirement is ReqHasQuest hasQuest && !hasQuest.m_applyNOT && !string.IsNullOrEmpty(hasQuest.m_questName)) {
                 yield return hasQuest.m_questName;
+            }
+            // A door kept for a quest's goals names the quest through them: a door that leads to a quest's variant of
+            // a room while one of its goals is incomplete must beat the default door.
+            else if (requirement is ReqHasGoal hasGoal && !hasGoal.m_applyNOT && !string.IsNullOrEmpty(hasGoal.m_questName)) {
+                yield return hasGoal.m_questName;
             }
         }
     }

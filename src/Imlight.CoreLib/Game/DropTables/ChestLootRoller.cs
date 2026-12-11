@@ -20,11 +20,13 @@
  * ========================================================================
  *
  * PURPOSE:
- * Finds and rolls the loot of a chest from the drop tables its minigame result names, or else from the
- * NpcDropTable of its template id, the same data mobs use.
+ * Finds and rolls the loot of a chest: from the NpcDropTable of its template id for the zone's world, else the one for
+ * its template id (the same data mobs use) when SpiralDB has one, else from the drop tables its minigame result names. SpiralDB's tables come first because the client's are
+ * shared across worlds (one silver chest treasure card table for Wizard City, Krokotopia, Marleybone, MooShu and
+ * Wysteria), so a world's chest gets its own loot.
  *
  * USAGE EXAMPLE:
- * var tables = ChestLootRoller.ResolveTableNames(namedTables, templateId);
+ * var tables = ChestLootRoller.ResolveTableNames(namedTables, templateId, wizard.Zone);
  * if (tables is not null) {
  *     var rolled = ChestLootRoller.Roll(tables, playerRef, playerObject, wizard);
  * }
@@ -37,7 +39,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/14/2026
+ * Last Updated: 11/24/2026
  */
 
 using Akka.Actor;
@@ -58,15 +60,19 @@ internal static class ChestLootRoller {
 
     private static readonly ConcurrentDictionary<(ulong, string), byte> s_reportedTableNames = new();
 
-    internal static IReadOnlyList<string> ResolveTableNames(IReadOnlyList<string> namedTables, ulong chestTemplateId) {
-        var resolved = ResolvingNames(namedTables, chestTemplateId);
-        if (resolved.Count > 0) {
-            return resolved;
+    internal static IReadOnlyList<string> ResolveTableNames(IReadOnlyList<string> namedTables, ulong chestTemplateId,
+        string zonePath) {
+        if (NpcDropTableCollection.TryGetDropTable(chestTemplateId, zonePath, out var worldDropTable)
+            && ResolvingNames(worldDropTable.DropTableNames, chestTemplateId) is { Count: > 0 } world) {
+            return world;
         }
 
-        return NpcDropTableCollection.TryGetDropTable(chestTemplateId, out var npcDropTable)
-            ? ResolvingNames(npcDropTable.DropTableNames, chestTemplateId)
-            : [];
+        if (NpcDropTableCollection.TryGetDropTable(chestTemplateId, out var npcDropTable)
+            && ResolvingNames(npcDropTable.DropTableNames, chestTemplateId) is { Count: > 0 } own) {
+            return own;
+        }
+
+        return ResolvingNames(namedTables, chestTemplateId);
     }
 
     internal static DropTableResult Roll(IReadOnlyList<string> tableNames, IActorRef playerRef, CoreObject playerObj, Wizard wizard)

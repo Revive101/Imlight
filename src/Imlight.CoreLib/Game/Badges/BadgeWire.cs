@@ -55,7 +55,9 @@ internal static class BadgeWire {
 
     internal const int MaxChunkBytes = 30000;
     internal const int MaxChunks = 255;
-    private const uint SerializationFlags = 4;
+    // The client reads only the transmitted fields (id, progress, complete, original progress) and takes the rest from
+    // its own badge templates; sending every field made it read a title string as the progress.
+    private const PropertyFlags SerializationFlags = PropertyFlags.Prop_Transmit;
 
     internal static List<IMessage> Build(Wizard wizard, BadgeCatalog catalog, IReadOnlyCollection<BadgeDefinition> entries, bool full) {
         var state = wizard.BadgeBehavior;

@@ -34,7 +34,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 08/15/2026
+ * Last Updated: 12/08/2026
  */
 
 using System.Collections.Generic;
@@ -60,35 +60,9 @@ internal sealed class CombatCreatureDeckComponent : ZoneEntityComponent, ICompon
         && gameObjectTemplate.m_behaviors.Any(x => x is DuelistBehaviorTemplate);
 
     // ctor
-    public CombatCreatureDeckComponent(ZoneEntity entity) : base(entity) { 
-        // Collect every behavior from the creature's equipment items.
-        var equipmentItemBehaviors = entity.Template.m_behaviors
-            .OfType<EquipmentBehaviorTemplate>()
-            .SelectMany(x => x.m_itemList)
-            .Select(x => CoreObjectFactory.GetCoreTemplate(x))
-            .Where(x => x != null)
-            .SelectMany(x => x.m_behaviors ?? []);
-
-        // Combine equipment item behaviors with the entity's own behaviors.
-        // MobDeckBehaviorTemplate can appear in either location.
-        var allBehaviors = entity.Template.m_behaviors
-            .Concat(equipmentItemBehaviors);
-
-        // MobDeckBehaviorTemplate stores spell names directly, if it exists.
-        var mobDeck = allBehaviors.OfType<MobDeckBehaviorTemplate>().FirstOrDefault();
-        if (mobDeck != null) {
-            AddSpellsFromNames(mobDeck.m_spellList);
-        }
-
-        // DeckBehaviorTemplate stores a deck name that maps to a SpiralDB spellbook.
-        // The deck is the union of both sources: the client's own spell names and the
-        // SpiralDB spellbook named by the deck behavior. Either source may be missing.
-        var deckBehavior = allBehaviors.OfType<DeckBehaviorTemplate>().FirstOrDefault();
-        if (deckBehavior is not null && !string.IsNullOrEmpty(deckBehavior.m_defaultDeck)) {
-            var spellbook = CreatureSpellbookCollection.GetCreatureSpellbook(deckBehavior.m_defaultDeck);
-            if (spellbook is not null) {
-                AddSpellbookSpells(spellbook);
-            }
+    public CombatCreatureDeckComponent(ZoneEntity entity) : base(entity) {
+        foreach (var spellId in SpellIdsOf(entity.Template)) {
+            AddSpell(spellId);
         }
 
         // A creature with an empty deck (no usable client names and no SpiralDB deck) falls
@@ -102,23 +76,43 @@ internal sealed class CombatCreatureDeckComponent : ZoneEntityComponent, ICompon
         }
     }
 
+    /// <summary>
+    /// The spells a creature template's deck holds: the client's spell names (MobDeckBehavior) and the SpiralDB spellbook
+    /// its deck behavior names, from the template or its equipment. Either source may be missing; unknown spells are left
+    /// out. A polymorph's form takes its deck from here too.
+    /// </summary>
+    internal static List<uint> SpellIdsOf(CoreTemplate template) {
+        // Combine equipment item behaviors with the template's own behaviors: both may hold the deck.
+        var ownBehaviors = template?.m_behaviors ?? [];
+        var allBehaviors = ownBehaviors.Concat(ownBehaviors
+            .OfType<EquipmentBehaviorTemplate>()
+            .SelectMany(x => x.m_itemList ?? [])
+            .Select(x => CoreObjectFactory.GetCoreTemplate(x))
+            .Where(x => x != null)
+            .SelectMany(x => x.m_behaviors ?? [])).ToList();
+
+        var ids = new List<uint>();
+
+        // MobDeckBehaviorTemplate stores spell names directly; unknown names are skipped (SpellFactory logs the miss).
+        foreach (var spellName in allBehaviors.OfType<MobDeckBehaviorTemplate>().SelectMany(x => x.m_spellList ?? [])) {
+            if (spellName.ToString().Length > 0 && SpellFactory.GetSpell(spellName.ToString()) is { } spell) {
+                ids.Add(spell.m_templateID);
+            }
+        }
+
+        // DeckBehaviorTemplate stores a deck name that maps to a SpiralDB spellbook.
+        var deckBehavior = allBehaviors.OfType<DeckBehaviorTemplate>().FirstOrDefault();
+        if (deckBehavior is not null && !string.IsNullOrEmpty(deckBehavior.m_defaultDeck)
+            && CreatureSpellbookCollection.GetCreatureSpellbook(deckBehavior.m_defaultDeck) is { } spellbook) {
+            ids.AddRange(spellbook.SpellTemplateIds);
+        }
+
+        return [.. ids.Distinct()];
+    }
+
     private void AddSpellbookSpells(CreatureSpellbook spellbook) {
         foreach (var spellId in spellbook.SpellTemplateIds) {
             AddSpell(spellId);
-        }
-    }
-
-    private void AddSpellsFromNames(List<ByteString> spellNames) {
-        foreach (var spellName in spellNames) {
-            if (spellName.ToString().Length == 0) {
-                continue;
-            }
-
-            // Unknown names are skipped; SpellFactory logs the miss.
-            var spell = SpellFactory.GetSpell(spellName.ToString());
-            if (spell is not null) {
-                AddSpell(spell.m_templateID);
-            }
         }
     }
 

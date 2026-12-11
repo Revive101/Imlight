@@ -136,11 +136,27 @@ public sealed class ZoneScriptState {
         }
     }
 
+    /// <summary>
+    /// Starts the trigger's fire count over: an activate event re-arms a trigger that has used its fires.
+    /// </summary>
+    public void ResetTriggerFires(string triggerName) {
+        if (!string.IsNullOrEmpty(triggerName)) {
+            _triggerFires.TryRemove(triggerName, out _);
+        }
+    }
+
     public int GetCounter(string name)
         => !string.IsNullOrEmpty(name) && _counters.TryGetValue(name, out var value) ? value : 0;
 
     public bool GetVariable(string questName, string varName)
         => _variables.TryGetValue(VariableKey(questName, varName), out var value) && value;
+
+    /// <summary>
+    /// True when a puzzle variable of this name is on for any of the zone's quests (a page placed in a journal
+    /// sets it for both the encounter and its challenge).
+    /// </summary>
+    public bool IsVariableSetForAnyQuest(string varName)
+        => _variables.Any(x => x.Value && x.Key.EndsWith("|" + varName, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Records a dungeon quest step of this instance and returns whether it is the first time the instance saw it.

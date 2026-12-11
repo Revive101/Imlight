@@ -360,10 +360,18 @@ internal class CommandModifyProtocol : CommandProtocol {
 
     [Command("addreagent")]
     [AuthRequired(AuthLevel.QualityAssurance)]
-    private void AddReagentCommand(string templateId) {
-        // Try to parse the item id.
-        if (!ulong.TryParse(templateId, out var templateIdLong)) {
+    private void AddReagentCommand([Remainder] string arguments) {
+        // "<template id> [count]": the count, 1 when left out, adds that many units at once.
+        var parts = (arguments ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || !ulong.TryParse(parts[0], out var templateIdLong)) {
             InformSenderClient("Invalid item id.");
+
+            return;
+        }
+
+        var count = 1;
+        if (parts.Length > 1 && (!int.TryParse(parts[1], out count) || count < 1)) {
+            InformSenderClient("Invalid count.");
 
             return;
         }
@@ -388,6 +396,10 @@ internal class CommandModifyProtocol : CommandProtocol {
             InformSenderClient("Could not add reagent to reagent bag.");
 
             return;
+        }
+
+        for (var added = 1; added < count && Context.Character.AddReagent(templateIdLong, out var more); added++) {
+            reagentObj = more;
         }
 
         var coSerializer = new CoreObjectSerializer(

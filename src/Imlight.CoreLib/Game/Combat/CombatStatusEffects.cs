@@ -36,7 +36,7 @@
  *
  * Created by: Jay
  * Version: KALI 1.0
- * Last Updated: 10/23/2026
+ * Last Updated: 12/09/2026
  */
 
 using System.Linq;
@@ -122,12 +122,12 @@ internal static class CombatStatusEffects {
 
     private static float ApplyDispel(SpellEffect effect, CombatDuelSubCircle target, CombatEffectContext context) {
         if (TakeBlock(target, kSpellEffects.kDispelBlock)) {
-            return CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+            return CombatHangingEffects.ActivateTime;
         }
 
         target._hangingEffects.Add(CombatHangingEffects.CopyForTarget(effect, context.SpellTemplateId));
 
-        return target.IsAlive ? CombatHangingEffects.HANGING_EFFECT_ADD_TIME : 0.0f;
+        return target.IsAlive ? CombatHangingEffects.AddTime(effect, context) : 0.0f;
     }
 
     private static float ApplyConfusion(SpellEffect effect, CombatDuelSubCircle caster, CombatDuelSubCircle target) {
@@ -139,7 +139,7 @@ internal static class CombatStatusEffects {
         }
 
         if (TakeBlock(target, kSpellEffects.kConfusionBlock)) {
-            return CombatHangingEffects.HANGING_EFFECT_CONSUME_TIME;
+            return CombatHangingEffects.ActivateTime;
         }
 
         participant.m_confused = effect.m_numRounds;

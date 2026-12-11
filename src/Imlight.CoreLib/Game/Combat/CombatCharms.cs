@@ -25,7 +25,7 @@
  * 
  * USAGE EXAMPLE:
  * var charms = CombatCharms.FindAppliedCharms(caster, effects);
- * int modifiedDamage = CombatCharms.GetOutgoingDamageFromCharms(charms, initialDamage);
+ * int modifiedDamage = CombatCharms.GetOutgoingDamageFromCharms(charms, effect, initialDamage);
  * 
  * NOTE:
  * Distinguishes between beneficial and harmful charms, ensuring proper
@@ -33,7 +33,7 @@
  * 
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 3/18/2025
+ * Last Updated: 12/09/2026
  */
 
 using Imcodec.ObjectProperty.TypeCache;
@@ -62,40 +62,19 @@ internal static class CombatCharms {
     internal static List<SpellEffect> FindAppliedCharms(CombatDuelSubCircle caster,
                                                         SpellEffect[] effects,
                                                         kHangingDisposition disposition = kHangingDisposition.kBoth) {
-        var appliedCharms = new List<SpellEffect>();
+        // As the client's charm pass: the caster's hanging list newest first; a charm counts when it applies to any of the
+        // spell's effects, nested ones too (the client's eligibility checks walk into lists); one charm for each spell, type,
+        // school and disposition (the newest of them).
+        var spellEffects = CombatEnchantments.Walk(effects).ToList();
+        var appliedCharms = Enumerable.Reverse(caster._hangingEffects)
+            .Where(x => CombatHangingEffects.MatchesDisposition(x, disposition) && spellEffects.Any(e => Applies(x, e)))
+            .ToList();
 
-        foreach (var effect in effects) {
-            var isDamageEffect = effect.m_effectType is kSpellEffects.kDamage
-                                                     or kSpellEffects.kDamageOverTime
-                                                     or kSpellEffects.kDamageNoCrit
-                                                     or kSpellEffects.kDamagePerTotalPipPower
-                                                     or kSpellEffects.kDivideDamage
-                                                     or kSpellEffects.kStealHealth;
-            var isHealEffect = effect.m_effectType is (kSpellEffects) 3 or (kSpellEffects) 76;
+        appliedCharms = [.. appliedCharms.DistinctBy(x => (x.m_spellTemplateID, x.m_effectType, x.m_sDamageType.ToString(),
+                                                           CombatHangingEffects.IsHarmful(x)))];
 
-            // Choose the beneficial or harmful charms based on the disposition.
-            var beneficialCharms = GetBeneficialCharms(caster);
-            var harmfulCharms = GetHarmfulCharms(caster);
-            var charms = disposition switch {
-                kHangingDisposition.kBeneficial => beneficialCharms,
-                kHangingDisposition.kHarmful => harmfulCharms,
-                _ => [.. beneficialCharms.Concat(harmfulCharms).Reverse()]
-            };
-
-            if (isDamageEffect) {
-                appliedCharms = [.. beneficialCharms
-                    .Where(x => x.m_sDamageType == effect.m_sDamageType || x.m_sDamageType == "All")
-                    .Concat(harmfulCharms.Where(x => x.m_sDamageType == effect.m_sDamageType || x.m_sDamageType == "All"))
-                    .Reverse()];
-            }
-            else if (isHealEffect) {
-                appliedCharms = [.. beneficialCharms.Where(x => x.m_effectType is kSpellEffects.kModifyOutgoingHeal
-                                                                           or kSpellEffects.kModifyOutgoingHealFlat)
-                                                .Reverse()];
-            }
-        }
-
-        return [.. appliedCharms.DistinctBy(x => x.m_spellTemplateID), .. CombatDamageModifiers.FindOutgoingModifiers(caster, effects)];
+        // The aura's charms come first, as the client plays them (its aura and shadow lists before the hanging list).
+        return [.. AuraCharms(caster, effects), .. appliedCharms, .. CombatDamageModifiers.FindOutgoingModifiers(caster, effects)];
     }
 
     /// <summary>
@@ -104,25 +83,89 @@ internal static class CombatCharms {
     /// <param name="charms">The array of spell effects representing the charms.</param>
     /// <param name="initialDamage">The initial damage value.</param>
     /// <returns>The calculated outgoing damage.</returns>
-    internal static int GetOutgoingDamageFromCharms(SpellEffect[] charms, int initialDamage = 0) {
+    internal static int GetOutgoingDamageFromCharms(SpellEffect[] charms, SpellEffect effect, int initialDamage = 0) {
+        // A spell's charms are those that reach any of its effects; each effect takes only those that reach it.
         foreach (var charm in charms) {
-            if (CombatDamageModifiers.IsOutgoingModifier(charm.m_effectType)) {
+            if (CombatDamageModifiers.IsOutgoingModifier(charm.m_effectType) || !Applies(charm, effect)) {
                 continue;
             }
 
-            var damageChange = charm.m_effectParam / 100.0f;
-            initialDamage = (int) Math.Floor(initialDamage * (1 + damageChange));
+            initialDamage = ScaleByPercent(initialDamage, charm.m_effectParam / 100.0f);
         }
 
         return initialDamage;
     }
 
-    private static IEnumerable<SpellEffect> GetBeneficialCharms(CombatDuelSubCircle target) => target._hangingEffects
-            .Where(x => x.m_effectType is kSpellEffects.kModifyOutgoingDamage && x.m_effectParam > 0
-                                       || x.m_effectType == kSpellEffects.kModifyOutgoingHeal
-                                       || x.m_effectType == kSpellEffects.kModifyOutgoingHealFlat);
+    /// <summary>
+    /// Scales an amount by a charm's or ward's percent as the client does (its helper at 0x1420e3270): the amount, held to
+    /// a million either way, times the percent plus itself in single precision, truncated; a gain never lowers it, a
+    /// loss never raises it.
+    /// </summary>
+    /// <param name="value">The amount.</param>
+    /// <param name="percent">The change as a fraction (0.35 for +35%).</param>
+    /// <returns>The scaled amount.</returns>
+    internal static int ScaleByPercent(int value, float percent) {
+        const int LIMIT = 1_000_000;
+        float held = Math.Clamp(value, -LIMIT, LIMIT);
+        var scaled = (int) (held * percent + held);
+        if (percent > 0 && value > scaled || percent < 0 && value < scaled) {
+            scaled = value;
+        }
 
-    private static IEnumerable<SpellEffect> GetHarmfulCharms(CombatDuelSubCircle target) => target._hangingEffects
-            .Where(x => x.m_effectType is kSpellEffects.kModifyOutgoingDamage && x.m_effectParam < 0);
+        return Math.Clamp(scaled, -LIMIT, LIMIT);
+    }
+
+    /// <summary>
+    /// Whether the effect deals damage that outgoing charms boost.
+    /// </summary>
+    // Whether a hanging charm boosts one of a spell's effects: a blade any damage effect of its school or of all schools, a
+    // steal health charm a steal of its school, a heal charm (percent or flat) a heal, heal over time or heal by ward.
+    internal static bool Applies(SpellEffect charm, SpellEffect effect) {
+        if (IsDamageEffect(effect)) {
+            return (charm.m_effectType == kSpellEffects.kModifyOutgoingDamage
+                    || effect.m_effectType == kSpellEffects.kStealHealth && charm.m_effectType == kSpellEffects.kModifyOutgoingStealHealth)
+                   && charm.m_effectParam != 0
+                   && (charm.m_sDamageType == effect.m_sDamageType || charm.m_sDamageType == "All");
+        }
+
+        // The client's heal charms reach heals, heals over time and heals by ward, of any school.
+        return effect.m_effectType is kSpellEffects.kHeal or kSpellEffects.kHealOverTime or kSpellEffects.kHealByWard
+               && charm.m_effectType is kSpellEffects.kModifyOutgoingHeal or kSpellEffects.kModifyOutgoingHealFlat;
+    }
+
+    // The effect types the client's outgoing damage charm reaches (its eligibility check): damage, damage that cannot crit,
+    // steal health, minion rank damage, a delayed cast, damage over time, deferred damage, damage per pip, divided damage
+    // and maximum health damage.
+    private static bool IsDamageEffect(SpellEffect effect) => effect.m_effectType is kSpellEffects.kDamage
+                                                                                 or kSpellEffects.kDamageNoCrit
+                                                                                 or kSpellEffects.kStealHealth
+                                                                                 or kSpellEffects.kMinionRankDamage
+                                                                                 or kSpellEffects.kDelayCast
+                                                                                 or kSpellEffects.kDamageOverTime
+                                                                                 or kSpellEffects.kDeferredDamage
+                                                                                 or kSpellEffects.kDamagePerTotalPipPower
+                                                                                 or kSpellEffects.kDivideDamage
+                                                                                 or kSpellEffects.kMaxHealthDamage;
+
+    /// <summary>
+    /// The caster's aura modifiers for the spell's damage (of its schools) or heals: copies, which the cast does not
+    /// spend.
+    /// </summary>
+    /// <summary>
+    /// How many of the modifiers the caster's shadow self holds the spell uses. The client shows each as an outgoing charm
+    /// (1.00 s on the caster, its spell's name: "Shadow Self Shepherd" before each Ghoul's steal), though none is spent.
+    /// </summary>
+    internal static int ShadowSelfChargesFor(CombatDuelSubCircle caster, IEnumerable<SpellEffect> effects) {
+        var walked = CombatEnchantments.Walk(effects).ToList();
+
+        return CombatShadow.HeldBy(caster).Count(x => walked.Any(e => Applies(x, e)));
+    }
+
+    // The charms the caster's aura (and shadow self) hold for the spell: the same rule as its hanging charms (Applies).
+    private static IEnumerable<SpellEffect> AuraCharms(CombatDuelSubCircle caster, SpellEffect[] effects) {
+        var walked = CombatEnchantments.Walk(effects).ToList();
+
+        return CombatAuras.Clones(caster, x => walked.Any(e => Applies(x, e)));
+    }
             
 }

@@ -98,20 +98,21 @@ internal sealed class ZonePlayerSupervisor(Core.Zone zone) : ZoneEntitySuperviso
         // Add the player to the list of players in the zone.
         EntityActors.Add(message.PlayerActor);
 
-        // Inform the player that they have been added to the zone.
-        var rsp = new ZONE_102_PROTOCOL.MSG_ADDPLAYERRSP {
-            WizardGameObject = message.PlayerObject
-        };
-        message.PlayerActor.Tell(rsp);
-
         // Objects only the client owns (doors, collision) keep the state a trigger gave them in this zone
-        // instance; a player who arrives later is told.
+        // instance; a player who arrives later is told, before the arrival is answered, so the states are in the
+        // player's first list of object states (DynaModService) and not replayed as changes.
         foreach (var (objectName, stateName) in _zone.ScriptState.SnapshotChangedObjects()) {
             message.PlayerActor.Tell(new CHARACTER_103_PROTOCOL.MSG_SENDDYNAMODSTATE {
                 ObjectName = objectName,
                 StateName = stateName,
             });
         }
+
+        // Inform the player that they have been added to the zone.
+        var rsp = new ZONE_102_PROTOCOL.MSG_ADDPLAYERRSP {
+            WizardGameObject = message.PlayerObject
+        };
+        message.PlayerActor.Tell(rsp);
 
         Logger.Debug("{Name} added to zone {ZoneName}.",
             Logger.Args(message.ActualWizardName, _zone.ZoneName));

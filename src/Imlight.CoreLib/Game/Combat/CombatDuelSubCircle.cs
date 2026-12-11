@@ -38,7 +38,7 @@
  *
  * Created by: Jooty
  * Version: KALI 1.0
- * Last Updated: 10/25/2026
+ * Last Updated: 12/09/2026
  */
 
 using Akka.Actor;
@@ -47,6 +47,7 @@ using Imcodec.Math;
 using Imcodec.MessageLayer.Generated;
 using Imcodec.ObjectProperty.TypeCache;
 using Imlight.Common;
+using Imlight.CoreLib.Game.Effects;
 using Imlight.CoreLib.Game.PvP.Data;
 using Imlight.CoreLib.Game.Spells;
 using Imlight.CoreLib.Game.Zone.Components;
@@ -81,7 +82,8 @@ public class CombatDuelSubCircle {
 
     private const float AGGRO_TIME_IN_SECONDS = 0.75f;
     internal const byte MAX_PIP_COUNT = 7;
-    private const byte PLAYER_HAND_SIZE = 7;
+    private const int MAX_PIP_ROUND_RATE = 10;
+    internal const byte PLAYER_HAND_SIZE = 7;
     private const int PARTICIPANT_QUERY_TIMEOUT_SECONDS = 5;
     private const int FIRST_PLAYER_SLOT_INDEX = 4;
 
@@ -96,10 +98,29 @@ public class CombatDuelSubCircle {
     // The stats the client gets. A duel that scales stats sends them unscaled and lets the client scale them itself.
     internal WizGameStats ClientGameStats => _clientGameStats ?? ParticipantGameStats?.GetCombatGameStats();
     internal WizGameStats ResolverGameStats => _resolverGameStats ?? CombatParticipant?.m_pGameStats;
-    internal CombatParticipant CombatParticipant { get; private set; }
+    internal CombatParticipant CombatParticipant {
+        get => _combatParticipant;
+        private set {
+            _combatParticipant = value;
+            ApplyCheatSettings();
+        }
+    }
+
+    private CombatParticipant _combatParticipant;
     internal bool IsBoss => CombatParticipant?.m_bossMob == true;
     internal bool AddedToDuel { get; set;}
     internal bool IsSummonedMinion { get; private set; }
+    // A creature a cheat brought in: it leaves its circle when it falls, like a minion, and is no kill of its own.
+    internal bool SpawnedByCheat { get; set; }
+    // Cast out of the duel (an Exit Combat spell): it leaves, standing, when the round ends.
+    internal bool LeavesAtRoundEnd { get; set; }
+    // While a polymorph stands in for the participant: its own deck, school and health (see CombatPolymorph).
+    internal PolymorphSaved PolymorphSaved { get; set; }
+    // Its shadow creature and shadow self, and the enemy its shadow creature is set on (see CombatShadow).
+    internal ShadowPresence ShadowCreature { get; set; }
+    internal ShadowPresence ShadowSelf { get; set; }
+    internal ShadowPactState Pact { get; set; }
+    internal CombatDuelSubCircle ShadowTarget { get; set; }
     // A sandboxed wizard fights with a copy of their stats, so nothing of the duel reaches the saved wizard.
     internal bool IsSandboxed { get; private set; }
     internal List<SpellEffect> _hangingEffects { get {
@@ -144,7 +165,27 @@ public class CombatDuelSubCircle {
         : (CombatTeam) CombatParticipant.m_teamID;
     internal bool IsMindControlled => CombatParticipant?.m_mindcontrolled > 0;
     internal bool IsAlive => ParticipantGameStats?.m_currentHitpoints > 0;
-    internal bool CheatNoFizzle;
+    /// <summary>
+    /// The participant's cheat settings (the client's CombatCheatSettings), kept in its participant for the client too.
+    /// </summary>
+    internal CombatCheatFlags CheatFlags { get; private set; }
+
+    internal bool HasCheat(CombatCheatFlags flag) => (CheatFlags & flag) != 0;
+        internal bool CheatBlockCrit => HasCheat(CombatCheatFlags.BlockCrit);
+
+    internal void SetCheatFlags(CombatCheatFlags flags) {
+        CheatFlags = flags;
+        ApplyCheatSettings();
+    }
+
+    private void ApplyCheatSettings() {
+        if (_combatParticipant is null || (CheatFlags == CombatCheatFlags.None && _combatParticipant.m_cheatSettings is null)) {
+            return;
+        }
+
+        (_combatParticipant.m_cheatSettings ??= new CombatCheatSettings()).m_settings = (uint) CheatFlags;
+    }
+
     internal CombatDeck _combatDeck;
     private WizGameStats _clientGameStats;
     private WizGameStats _resolverGameStats;
@@ -202,10 +243,16 @@ public class CombatDuelSubCircle {
     }
 
     internal void RemoveParticipant() {
+        // A polymorphed participant leaves as itself, so a wizard never keeps the form's health.
+        CombatPolymorph.End(this);
+        PolymorphSaved = null;
+        CombatShadow.Clear(this);
         ParticipantActor = null;
         ParticipantObject = null;
         CombatParticipant = null;
         AddedToDuel = false;
+        SpawnedByCheat = false;
+        LeavesAtRoundEnd = false;
     }
 
     internal Hand DrawHand() {
@@ -269,31 +316,150 @@ public class CombatDuelSubCircle {
     }
 
     /// <summary>
-    /// The pip type gained at the last pip gain: 1 generic, 2 power, 5 none.
+    /// What the last pip gain did, as the client's Duel::UpdateOnePip records it: 0 nothing, 1 a pip, 2 a power pip,
+    /// 4 a pip converted to a power pip at full pips, 5 no pips to gain.
     /// </summary>
     internal uint AcquiredPipType { get; private set; } = 1;
 
+    /// <summary>
+    /// The round's pip gain, as the client's Duel::UpdateOnePip: nothing at a Dampen-style cap; at full pips a roll to
+    /// convert a pip to a power pip; else one pip, power on the power pip roll.
+    /// </summary>
     internal void DoPipGain() {
-        // todo: at max pips the client rolls a pip conversion; the server tracks no conversion, so nothing happens.
-        // todo: the pip round rate (auras and effects) is not tracked, so the rate is always 1.
-        AcquiredPipType = 1;
-        if (CombatPipPayment.TotalPips(CombatParticipant.m_pipCount) >= MAX_PIP_COUNT) {
+        AcquiredPipType = 0;
+        var globalEffects = CombatEffectApplicator.GetCurrentGlobalEffects(_duelActor.Duel).ToList();
+        GainPips(globalEffects);
+        CountDownPipRoundRates();
+    }
+
+    private void GainPips(List<SpellEffect> globalEffects) {
+        var totalPips = CombatPipPayment.TotalPips(CombatParticipant.m_pipCount);
+        var cap = globalEffects.FirstOrDefault(x => x.m_effectType == kSpellEffects.kDampen)?.m_effectParam ?? 0;
+        if (cap != 0 && totalPips >= cap) {
             return;
         }
 
-        var chance = DeterminePowerPipChance(CombatPipPayment.TotalPips(CombatParticipant.m_pipCount));
-        var roll = Random.Shared.NextSingle() * 100.0f;
-        var gainedPowerPip = roll < chance;
-        Logger.Debug("Slot {0} | Pip gain | Chance {1} | Roll {2} | Type {3}",
-            Logger.Args(SlotIndex, chance, roll, gainedPowerPip ? 2 : 1));
+        if (totalPips >= MAX_PIP_COUNT) {
+            ConvertPip();
 
-        if (gainedPowerPip) {
-            AcquiredPipType = 2;
+            return;
+        }
+
+        var chance = DeterminePowerPipChance(globalEffects);
+        var count = PipRoundRate(globalEffects);
+        if (count <= 0) {
+            AcquiredPipType = 5;
+
+            return;
+        }
+
+        // One roll for the round: every pip it gives is a power pip or every one a pip, none past full.
+        var roll = Random.Shared.NextSingle() * 100.0f;
+        var gainedPowerPip = chance > roll;
+        Logger.Debug("Slot {0} | Pip gain | Chance {1} | Roll {2} | Type {3} | Count {4}",
+            Logger.Args(SlotIndex, chance, roll, gainedPowerPip ? 2 : 1, count));
+
+        AcquiredPipType = gainedPowerPip ? 2u : 1u;
+        for (var i = 0; i < count && CombatPipPayment.TotalPips(CombatParticipant.m_pipCount) < MAX_PIP_COUNT; i++) {
+            if (gainedPowerPip) {
+                CombatParticipant.m_pipCount.m_powerPips++;
+            }
+            else {
+                CombatParticipant.m_pipCount.m_genericPips++;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds a pip round rate change (Quicken, Impede): the client's AddPipRoundRate, a delta for a number of rounds.
+    /// </summary>
+    internal void AddPipRoundRate(int delta, int rounds) {
+        if (CombatParticipant is null) {
+            return;
+        }
+
+        (CombatParticipant.m_pipRoundRates ??= []).Add(new ModifyPipRoundRateData { m_delta = delta, m_rounds = rounds });
+    }
+
+    // The pips a round gives, as the client's: 1 plus the participant's rate changes and a global's, from 0 to 10.
+    private int PipRoundRate(List<SpellEffect> globalEffects) {
+        var rate = 1 + (CombatParticipant.m_pipRoundRates?.Where(x => x is not null).Sum(x => x.m_delta) ?? 0)
+                     + globalEffects.Where(x => x.m_effectType == kSpellEffects.kModifyPipRoundRate).Sum(x => x.m_effectParam);
+
+        return Math.Clamp(rate, 0, MAX_PIP_ROUND_RATE);
+    }
+
+    // After the round's pip gain each rate change counts a round down and those spent go (the client's own pass).
+    private void CountDownPipRoundRates() {
+        var rates = CombatParticipant.m_pipRoundRates;
+        if (rates is null) {
+            return;
+        }
+
+        foreach (var rate in rates.Where(x => x is not null)) {
+            rate.m_rounds--;
+        }
+
+        rates.RemoveAll(x => x is null || x.m_rounds <= 0);
+    }
+
+    // At full pips: a pip becomes a power pip on the pip conversion roll (0 to 99) or the pip convert cheat.
+    private void ConvertPip() {
+        var chance = PipConversionPercent();
+        var roll = Random.Shared.NextSingle() * 99.0f;
+        if (!(chance > roll) && !HasCheat(CombatCheatFlags.PipConvert)) {
+            return;
+        }
+
+        Logger.Debug("Slot {0} | Pip conversion | Chance {1} | Roll {2}", Logger.Args(SlotIndex, chance, roll));
+        AcquiredPipType = 4;
+        if (CombatParticipant.m_pipCount.m_genericPips > 0) {
+            CombatParticipant.m_pipCount.m_genericPips--;
             CombatParticipant.m_pipCount.m_powerPips++;
         }
-        else {
-            CombatParticipant.m_pipCount.m_genericPips++;
+    }
+
+    /// <summary>
+    /// The chance, in percent, that a pip converts at full pips: the client's CalcPipConversionPercent. For each school,
+    /// its rating (all-school base and rating plus the school's) through the level's values in WizStatisticEffectConfig:
+    /// min(cap, scalarBase * rating - max(0, (level - threshold) * scalingFactor)), at least 0.01 for any rating; the best.
+    /// </summary>
+    private float PipConversionPercent() {
+        var stats = ResolverGameStats;
+        var config = WizStatisticEffectConfigLoader.Config;
+        var perSchool = stats?.m_pipConversionRatingPerSchool;
+        if (config?.m_pipConversionLevelData is null || perSchool is null) {
+            return 0.0f;
         }
+
+        var level = ParticipantGameStats?.Level ?? 0;
+        var values = config.m_pipConversionLevelData.FirstOrDefault(x => x is not null && level >= x.m_minLevel)?.m_levelValues;
+        if (values is null) {
+            return 0.0f;
+        }
+
+        var best = 0.0f;
+        for (var i = 0; i < perSchool.Count; i++) {
+            var rating = stats.m_pipConversionBaseAllSchools + stats.m_pipConversionRatingAll + perSchool[i];
+            if (stats.m_pipConversionBasePerSchool is { } basePerSchool && i < basePerSchool.Count) {
+                rating += basePerSchool[i];
+            }
+
+            var school = rating > 0 ? 0.01f : 0.0f;
+            foreach (var value in values.Where(x => x is not null)) {
+                var penalty = Math.Max(0.0f, (level - config.m_pipConversionLevelThreshold) * value.m_scalingFactor);
+                var percent = Math.Max(0.0f, value.m_scalarBase * rating - penalty);
+                if (rating != 0) {
+                    percent = Math.Max(0.01f, percent);
+                }
+
+                school = Math.Max(Math.Min(value.m_capValue, percent), school);
+            }
+
+            best = Math.Max(best, school);
+        }
+
+        return best * 100.0f;
     }
 
     internal bool HasSchoolMastery(uint magicSchoolID) {
@@ -411,7 +577,20 @@ public class CombatDuelSubCircle {
         CombatParticipant.m_teamID = CombatParticipant.m_originalTeam;
     }
 
+    /// <summary>
+    /// A percent of the participant's maximum health, as the client works it out: truncated, in single precision.
+    /// </summary>
+    internal int PercentOfMaxHealth(int percent) => (int) ((float) (percent * ParticipantGameStats.m_baseHitpoints) / 100.0f);
+
     internal void DamageParticipant(int damage) {
+        // Each hit counts this participant's delayed casts down (the client's CheckDelayCasts).
+        CombatDelayedCasts.OnDamage(this, damage);
+
+        // God mode (the client's Invincible cheat): every change to health puts it back to full.
+        if (HasCheat(CombatCheatFlags.Invincible)) {
+            damage = ParticipantGameStats.m_currentHitpoints - ParticipantGameStats.m_baseHitpoints;
+        }
+
         // If the participant is a player, update their health.
         if (_wizard is not null && !IsSandboxed) {
             var currentHealth = ParticipantGameStats.m_currentHitpoints;
@@ -585,10 +764,16 @@ public class CombatDuelSubCircle {
         var temporarySpells = new List<CombatDeckSpellData>();
         var equippedDeckId = _wizard.EquipmentBehavior.SlotList
             .FirstOrDefault(s => s.SlotType == EquipmentSlotType.Deck)?.ItemId;
+        // Each excluded copy leaves one copy of its card out: the rest still go in.
+        var excludedLeft = new Dictionary<uint, int>();
         foreach (var tempSpell in _wizard.SpellbookBehavior.TemporarySpells) {
-            // Check if this item spell is excluded for the equipped deck.
-            if (equippedDeckId != null
-                && _wizard.SpellbookBehavior.IsItemSpellExcluded(equippedDeckId.Value, tempSpell.m_templateID)) {
+            if (equippedDeckId != null && !excludedLeft.ContainsKey(tempSpell.m_templateID)) {
+                excludedLeft[tempSpell.m_templateID]
+                    = _wizard.SpellbookBehavior.ExcludedItemSpellCount(equippedDeckId.Value, tempSpell.m_templateID);
+            }
+
+            if (excludedLeft.GetValueOrDefault(tempSpell.m_templateID) > 0) {
+                excludedLeft[tempSpell.m_templateID]--;
                 continue;
             }
 
@@ -606,6 +791,10 @@ public class CombatDuelSubCircle {
             }
         }
         allSpells.AddRange(temporarySpells);
+        Logger.Debug("Slot {0} | Deck: {1} spells, {2} item cards of {3} ({4} excluded), {5} treasure cards",
+            Logger.Args(SlotIndex, allSpells.Count - temporarySpells.Count, temporarySpells.Sum(s => s.Quantity),
+                _wizard.SpellbookBehavior.TemporarySpells.Count,
+                _wizard.SpellbookBehavior.TemporarySpells.Count - temporarySpells.Sum(s => s.Quantity), vaultSpells.Count));
         _combatDeck = new CombatDeck(allSpells, vaultSpells, PLAYER_HAND_SIZE);
 
         CombatParticipant = new CombatParticipant {
@@ -637,6 +826,11 @@ public class CombatDuelSubCircle {
             m_rotation = _rotation,
             m_radius = _radius,
         };
+
+        // The player's QA cheats, in the participant before the client is sent it (its own copy of the fight reads them).
+        if (TryAskParticipant<COMBAT_106_PROTOCOL.MSG_CHEATSETTINGS>(new COMBAT_106_PROTOCOL.MSG_QUERYCHEATSETTINGS(), out var cheats)) {
+            SetCheatFlags((CombatCheatFlags) cheats.Flags);
+        }
         CombatArchmastery.InitializeForPlayer(this);
 
         return true;
@@ -786,22 +980,15 @@ public class CombatDuelSubCircle {
         return pipCount;
     }
 
-    private float DeterminePowerPipChance(int totalPips) {
+    private float DeterminePowerPipChance(List<SpellEffect> globalEffects) {
         // Scripted duels never grant power pips.
         if (_duelActor.IsScriptedDuel()) {
             return -0.0001f;
         }
 
-        var globalEffects = CombatEffectApplicator.GetCurrentGlobalEffects(_duelActor.Duel).ToList();
-        var cap = globalEffects.FirstOrDefault(x => x.m_effectType == kSpellEffects.kDampen)?.m_effectParam ?? 0;
-        if (cap != 0 && totalPips >= cap) {
-            return 0.0f;
-        }
-
-        // todo: auras are not tracked server-side, so aura chance adds 0.
         var stats = ResolverGameStats;
         var chance = 100.0f * (stats.m_powerPipBase + stats.m_powerPipBonusPercentAll);
-        foreach (var effect in globalEffects.Where(x => x.m_effectType == kSpellEffects.kModifyPowerPipChance)) {
+        foreach (var effect in globalEffects.Concat(CombatAuras.Held(this)).Where(x => x.m_effectType == kSpellEffects.kModifyPowerPipChance)) {
             chance += effect.m_effectParam;
         }
 
